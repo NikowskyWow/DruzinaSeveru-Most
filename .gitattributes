@@ -1,0 +1,2 @@
+# skript sa uklada bajt po bajte (SHA256 sa musi zhodovat s webom)
+*.ps1 -text
