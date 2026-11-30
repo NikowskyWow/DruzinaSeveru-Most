@@ -4,13 +4,13 @@ Malý skript pre officerov gildy **Družina Severu** (WoW Forever). Beží na PC
 
 - **EPGP** zo súboru addonu NikoDruzina,
 - **roster gildy** s rankami, ktorý addon officera zapíše pri odhlásení alebo `/reload` (web podľa neho nastaví roly na Discorde do minúty, Battle.net ukazuje zmeny asi o 15 minút neskôr),
-- **ceny z AH** z TSM desktop app (ak ju máš).
+- **ceny z AH** z TSM desktop app alebo z addonu Auctionator (stačí jedno z nich, môžu byť aj oba).
 
 V repozitári sú dva súbory:
 
 | Súbor | Čo to je |
 |---|---|
-| [`DruzinaSeveru-Most.ps1`](DruzinaSeveru-Most.ps1) | celý skript: asi 500 riadkov PowerShellu, ktorý je súčasťou Windows |
+| [`DruzinaSeveru-Most.ps1`](DruzinaSeveru-Most.ps1) | celý skript: asi 550 riadkov PowerShellu, ktorý je súčasťou Windows |
 | [`Spustit Most.cmd`](Spustit%20Most.cmd) | dva riadky, ktoré skript spustia dvojklikom |
 
 Oba si pred spustením pokojne celé prečítaj (pravý klik → Upraviť alebo Otvoriť v Poznámkovom bloku).
@@ -33,12 +33,15 @@ Pri prvom spustení sa skript skopíruje do `%APPDATA%\DruzinaSeveru` a pridá s
 
 ## Čo skript robí a čo nie
 
-**Číta len tieto dva súbory:**
+**Číta len tieto tri súbory:**
 
 | Súbor | Čo v ňom je |
 |---|---|
 | `WoW Forever\WTF\Account\<účet>\SavedVariables\NikoDruzina.lua` | EPGP záznamy a roster gildy z addonu NikoDruzina |
 | `WoW Forever\Interface\AddOns\TradeSkillMaster_AppHelper\AppData.lua` | ceny z AH, ktoré sťahuje TSM desktop app |
+| `WoW Forever\WTF\Account\<účet>\SavedVariables\Auctionator.lua` | ceny z AH z posledného veľkého skenu Auctionatora |
+
+Z `Auctionator.lua` vystrihne a pošle **len cenovú databázu** a čas posledného veľkého skenu. História tvojich predajov, nákupné zoznamy, posledné hľadania ani nastavenia z neho nikdy neodídu.
 
 Pri prvom spustení ešte nájde priečinok hry (z registra Windows alebo bežných ciest, inak sa ťa spýta).
 
@@ -46,7 +49,8 @@ Pri prvom spustení ešte nájde priečinok hry (z registra Windows alebo bežn�
 
 - `NikoDruzina.lua`, keď sa zmení (po `/reload` alebo odhlásení),
 - ceny TSM, len keď sú novšie než tie, ktoré už web má (pri viacerých officeroch stačí jeden upload),
-- raz za 5 minút krátke hlásenie: verzia skriptu a či našiel oba súbory (officeri to vidia na webe).
+- ceny z Auctionatora, len po novom veľkom skene, ktorý je novší než ten na webe,
+- raz za 5 minút krátke hlásenie: verzia skriptu a ktoré súbory našiel (officeri to vidia na webe).
 
 **Nerobí:**
 
@@ -83,7 +87,7 @@ Pravým klikom na ikonu:
 | **Odinstalovat** | odstráni most z tohto počítača (pozri nižšie) |
 | **Ukoncit** | zastaví most, spustíš ho znova z ponuky Štart |
 
-Ak na PC chýba TSM desktop app, skript ťa raz upozorní. EPGP a roster posiela ďalej, len ceny nie.
+Ak na PC nie je TSM desktop app ani Auctionator, skript ťa raz upozorní. EPGP a roster posiela ďalej, len ceny nie.
 
 ## Odinštalovanie
 
