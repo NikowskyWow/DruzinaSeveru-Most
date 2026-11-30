@@ -9,23 +9,32 @@
 #   3. Raz za 5 minut povie webu svoju verziu a ci najde oba subory (vidia to officeri na stranke Most).
 # Do priecinka WoW nic nezapisuje, iny subor neotvara, hesla ani Battle.net ucet nepouziva.
 # Posiela len na adresu nizsie ($Server). Kazde odoslanie zapise do logu (menu ikony -> Otvorit log).
-# Nastavenia a log: %APPDATA%\DruzinaSeveru\ (kluc je zasifrovany cez Windows, precita ho len tvoj ucet na tomto PC).
 #
-# Spustenie: powershell -ExecutionPolicy Bypass -File DruzinaSeveru-Most.ps1
-#   -Setup  znova zadat kluc a priecinok hry
-#   -Once   jedna kontrola bez ikony (vypise vysledok)
+# Instalacia (subor "Spustit Most.cmd" dvojklikom): skript sa skopiruje do %APPDATA%\DruzinaSeveru,
+# prida sa do ponuky Start a pri prvom spusteni otvori web, kde ho officer povoli (parovanie, ziadne kopirovanie kluca).
+# V %APPDATA%\DruzinaSeveru su aj nastavenia a log; kluc je zasifrovany cez Windows (precita ho len tvoj ucet na tomto PC).
+# Odinstalovanie: ikona pri hodinach -> Odinstalovat (zmaze skratky, nastavenia a zrusi kluc na webe).
+#
+# Rucne spustenie: powershell -ExecutionPolicy Bypass -File DruzinaSeveru-Most.ps1
+#   -Setup     znova sparovat s webom a najst priecinok hry
+#   -Once      jedna kontrola bez ikony (vypise vysledok)
+#   -Key <k>   kluc z webu namiesto parovania (Officer -> Most -> Kluc rucne)
 
-param([switch]$Setup, [switch]$Once, [switch]$Hidden, [string]$Server = 'https://druzinaseveru.eu')
+param([switch]$Install, [switch]$Setup, [switch]$Once, [switch]$Hidden, [string]$Key = '', [string]$Server = 'https://druzinaseveru.eu')
 
-$Version = '1.0.0'
+$Version = '1.1.0'
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
 $Dir = Join-Path $env:APPDATA 'DruzinaSeveru'
 $ConfigFile = Join-Path $Dir 'most.json'
 $LogFile = Join-Path $Dir 'most.log'
+$InstallPath = Join-Path $Dir 'DruzinaSeveru-Most.ps1'
 $Title = 'Most Druziny Severu'
+$StartupLink = Join-Path ([Environment]::GetFolderPath('Startup')) 'Most Druziny Severu.lnk'
+$StartMenuLink = Join-Path ([Environment]::GetFolderPath('Programs')) 'Most Druziny Severu.lnk'
+$PowerShell = Join-Path $PSHOME 'powershell.exe'
 New-Item -ItemType Directory -Force -Path $Dir | Out-Null
 
 # --- Log a nastavenia ---
@@ -58,6 +67,28 @@ function Get-Key($Cfg) {
     } catch { return $null }
 }
 
+function Show-Message([string]$Text, [string]$Buttons = 'OK') {
+    return [Windows.Forms.MessageBox]::Show($Text, $Title, $Buttons)
+}
+
+# --- Skratky (ponuka Start, spustanie s Windowsom) ---
+
+function New-Shortcut([string]$Path) {
+    $sh = New-Object -ComObject WScript.Shell
+    $lnk = $sh.CreateShortcut($Path)
+    $lnk.TargetPath = $PowerShell
+    $lnk.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$InstallPath`" -Hidden"
+    $lnk.WorkingDirectory = $Dir
+    $lnk.IconLocation = "$PowerShell,0"
+    $lnk.Description = 'Posiela EPGP, roster gildy a ceny TSM na druzinaseveru.eu'
+    $lnk.Save()
+}
+
+function Set-AutoStart([bool]$On) {
+    if ($On) { New-Shortcut $StartupLink; Write-Log 'Spustanie s Windowsom: zapnute' }
+    elseif (Test-Path $StartupLink) { Remove-Item $StartupLink -Force; Write-Log 'Spustanie s Windowsom: vypnute' }
+}
+
 # --- Priecinok hry ---
 
 function Test-WowDir([string]$Path) {
@@ -80,22 +111,135 @@ function Find-WowDir {
     return $null
 }
 
-# --- Prve spustenie: kluc, priecinok hry, spustanie s Windowsom ---
+# --- Web ---
+
+# Odpoved je UTF-8, PowerShell 5.1 ju v chybe precita ako Latin-1
+function Get-WebError($Err) {
+    $code = 0
+    if ($Err.Exception.Response) { $code = [int]$Err.Exception.Response.StatusCode }
+    $msg = $Err.Exception.Message
+    if ($Err.ErrorDetails -and $Err.ErrorDetails.Message) {
+        $raw = [Text.Encoding]::UTF8.GetString([Text.Encoding]::GetEncoding(28591).GetBytes($Err.ErrorDetails.Message))
+        try { $msg = ($raw | ConvertFrom-Json).error } catch { $msg = $raw }
+    }
+    return [pscustomobject]@{ ok = $false; code = $code; error = $msg }
+}
+
+function Get-Gzip([byte[]]$Bytes) {
+    $ms = New-Object IO.MemoryStream
+    $gz = New-Object IO.Compression.GZipStream($ms, [IO.Compression.CompressionMode]::Compress)
+    $gz.Write($Bytes, 0, $Bytes.Length)
+    $gz.Close()
+    return ,$ms.ToArray()   # ciarka: pole bajtov vratit cele, nie po prvkoch
+}
+
+function Invoke-Web([string]$Path, [byte[]]$Body, [bool]$Gzip) {
+    $headers = @{ Authorization = "Bearer $script:ApiKey" }
+    $data = $Body
+    if ($Gzip) { $headers['Content-Encoding'] = 'gzip'; $data = Get-Gzip $Body }
+    try {
+        $r = Invoke-WebRequest -Uri ($Server + $Path) -Method Post -Body $data -Headers $headers -ContentType 'application/octet-stream' -UseBasicParsing -TimeoutSec 60
+        return [pscustomobject]@{ ok = $true; sent = $data.Length; data = ($r.Content | ConvertFrom-Json) }
+    } catch {
+        $e = Get-WebError $_
+        $e | Add-Member -NotePropertyName sent -NotePropertyValue $data.Length
+        return $e
+    }
+}
+
+# Parovanie (este bez kluca)
+function Invoke-Pair([string]$Path, $Obj) {
+    try {
+        $body = [Text.Encoding]::UTF8.GetBytes(($Obj | ConvertTo-Json -Compress))
+        $r = Invoke-WebRequest -Uri ($Server + $Path) -Method Post -Body $body -ContentType 'application/json' -UseBasicParsing -TimeoutSec 30
+        return [pscustomobject]@{ ok = $true; data = ($r.Content | ConvertFrom-Json) }
+    } catch { return Get-WebError $_ }
+}
+
+# --- Parovanie: kod v okne, web sa otvori, officer klikne Povolit, kluc si skript vyzdvihne sam ---
+
+function Invoke-Pairing {
+    $start = Invoke-Pair '/api/bridge/pair/start' @{ computer = $env:COMPUTERNAME }
+    if (-not $start.ok) {
+        Show-Message "Web $Server nie je dostupny ($($start.code) $($start.error)). Skus to o chvilu znova." | Out-Null
+        return $null
+    }
+    $p = $start.data
+    $script:PairKey = $null
+
+    $form = New-Object Windows.Forms.Form
+    $form.Text = $Title
+    $form.Size = New-Object Drawing.Size(440, 300)
+    $form.StartPosition = 'CenterScreen'
+    $form.FormBorderStyle = 'FixedDialog'
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.TopMost = $true
+    $info = New-Object Windows.Forms.Label
+    $info.Text = "V prehliadaci sa otvorila stranka druzinaseveru.eu.`nOver, ze je tam rovnaky kod, a klikni Povolit tento pocitac.`n(Ak nie si prihlaseny, prihlas sa cez Discord.)"
+    $info.Location = New-Object Drawing.Point(20, 15)
+    $info.Size = New-Object Drawing.Size(390, 60)
+    $code = New-Object Windows.Forms.Label
+    $code.Text = $p.code
+    $code.Font = New-Object Drawing.Font('Consolas', 30, [Drawing.FontStyle]::Bold)
+    $code.TextAlign = 'MiddleCenter'
+    $code.Location = New-Object Drawing.Point(20, 80)
+    $code.Size = New-Object Drawing.Size(390, 60)
+    $state = New-Object Windows.Forms.Label
+    $state.Text = 'Cakam na povolenie na webe...'
+    $state.TextAlign = 'MiddleCenter'
+    $state.Location = New-Object Drawing.Point(20, 145)
+    $state.Size = New-Object Drawing.Size(390, 30)
+    $open = New-Object Windows.Forms.Button
+    $open.Text = 'Otvorit stranku znova'
+    $open.Location = New-Object Drawing.Point(60, 200)
+    $open.Size = New-Object Drawing.Size(160, 30)
+    $open.add_Click({ Start-Process $p.url })
+    $cancel = New-Object Windows.Forms.Button
+    $cancel.Text = 'Zrusit'
+    $cancel.Location = New-Object Drawing.Point(240, 200)
+    $cancel.Size = New-Object Drawing.Size(120, 30)
+    $cancel.add_Click({ $form.Close() })
+    $form.Controls.AddRange(@($info, $code, $state, $open, $cancel))
+
+    $timer = New-Object Windows.Forms.Timer
+    $timer.Interval = 3000
+    $timer.add_Tick({
+        $r = Invoke-Pair '/api/bridge/pair/poll' @{ secret = $p.secret }
+        if (-not $r.ok) { $state.Text = 'Web neodpoveda, skusam znova...'; return }
+        switch ($r.data.status) {
+            'approved' {
+                $timer.Stop()
+                $script:PairKey = $r.data.key
+                $state.Text = "Povolil $($r.data.user). Hotovo."
+                $form.Refresh()
+                Start-Sleep -Milliseconds 800
+                $form.Close()
+            }
+            'expired' { $timer.Stop(); $state.Text = 'Kod vyprsal (10 minut). Zatvor okno a spusti Most znova.' }
+            'taken' { $timer.Stop(); $state.Text = 'Kod uz bol pouzity. Spusti Most znova.' }
+        }
+    })
+    $form.add_Shown({ Start-Process $p.url; $timer.Start() })
+    $form.ShowDialog() | Out-Null
+    $timer.Stop()
+    return $script:PairKey
+}
+
+# --- Prve spustenie: parovanie, priecinok hry, spustanie s Windowsom ---
 
 function Invoke-Setup($Cfg) {
-    $msg = "Vloz kluc z webu ($Server -> Officer -> Most -> Novy kluc).`nKluc smie len nahravat data a mozes ho kedykolvek zrusit."
-    $key = [Microsoft.VisualBasic.Interaction]::InputBox($msg, $Title, '').Trim()
-    if ($key -notmatch '^[0-9a-fA-F]{64}$') {
-        [Windows.Forms.MessageBox]::Show('Kluc ma 64 znakov (0-9, a-f). Skus to znova.', $Title) | Out-Null
-        return $false
-    }
-    Set-Prop $Cfg 'key' (ConvertTo-SecureString $key.ToLower() -AsPlainText -Force | ConvertFrom-SecureString)
+    $k = $Key.Trim().ToLower()
+    if (-not $k) { $k = Invoke-Pairing }
+    if ($k -notmatch '^[0-9a-f]{64}$') { return $false }
+    Set-Prop $Cfg 'key' (ConvertTo-SecureString $k -AsPlainText -Force | ConvertFrom-SecureString)
     $wow = Find-WowDir
     if (-not $wow) {
+        Show-Message 'Nenasiel som WoW Forever. V dalsom okne vyber priecinok _forever_ (je v nom WTF a Interface).' | Out-Null
         $dlg = New-Object Windows.Forms.FolderBrowserDialog
-        $dlg.Description = 'Vyber priecinok WoW Forever (ten, v ktorom je WTF a Interface, zvycajne _forever_).'
+        $dlg.Description = 'Priecinok WoW Forever (_forever_, je v nom WTF a Interface)'
         if ($dlg.ShowDialog() -ne 'OK' -or -not (Test-WowDir $dlg.SelectedPath)) {
-            [Windows.Forms.MessageBox]::Show('V tomto priecinku nie je WTF ani Interface. Spusti most znova s -Setup.', $Title) | Out-Null
+            Show-Message 'V tomto priecinku nie je WTF ani Interface. Spusti Most znova.' | Out-Null
             return $false
         }
         $wow = $dlg.SelectedPath
@@ -103,29 +247,13 @@ function Invoke-Setup($Cfg) {
     Set-Prop $Cfg 'wow' $wow
     Save-Config $Cfg
     if (-not $Cfg.autostartAsked) {
-        $ans = [Windows.Forms.MessageBox]::Show('Spustat most automaticky so systemom Windows?', $Title, 'YesNo')
+        $ans = Show-Message "Most je pripraveny (hra: $wow).`n`nSpustat ho automaticky so systemom Windows?" 'YesNo'
         Set-AutoStart ($ans -eq 'Yes')
         Set-Prop $Cfg 'autostartAsked' $true
         Save-Config $Cfg
     }
     Write-Log "Nastavene: priecinok hry $wow"
     return $true
-}
-
-$StartupLink = Join-Path ([Environment]::GetFolderPath('Startup')) 'Most Druziny Severu.lnk'
-function Set-AutoStart([bool]$On) {
-    if ($On) {
-        $sh = New-Object -ComObject WScript.Shell
-        $lnk = $sh.CreateShortcut($StartupLink)
-        $lnk.TargetPath = Join-Path $PSHOME 'powershell.exe'
-        $lnk.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Hidden"
-        $lnk.WorkingDirectory = $Dir
-        $lnk.Save()
-        Write-Log 'Spustanie s Windowsom: zapnute'
-    } elseif (Test-Path $StartupLink) {
-        Remove-Item $StartupLink -Force
-        Write-Log 'Spustanie s Windowsom: vypnute'
-    }
 }
 
 # --- Subory ---
@@ -142,7 +270,7 @@ function Get-TsmFile([string]$Wow) {
     return $null
 }
 
-# Najnovsi cas stiahnutia cien realmu (unix sekundy) z hlaviciek sekcii, bez citania celych dat
+# Najnovsi cas stiahnutia cien realmu (unix sekundy) z hlaviciek sekcii
 function Get-TsmTime($File) {
     $text = [IO.File]::ReadAllText($File.FullName)
     $max = 0
@@ -151,14 +279,6 @@ function Get-TsmTime($File) {
         if ($t -gt $max) { $max = $t }
     }
     return $max
-}
-
-function Get-Gzip([byte[]]$Bytes) {
-    $ms = New-Object IO.MemoryStream
-    $gz = New-Object IO.Compression.GZipStream($ms, [IO.Compression.CompressionMode]::Compress)
-    $gz.Write($Bytes, 0, $Bytes.Length)
-    $gz.Close()
-    return ,$ms.ToArray()   # ciarka: pole bajtov vratit cele, nie po prvkoch
 }
 
 # Subor, ktory hra prave zapisuje, moze byt zamknuty: precitat az ked je zapis hotovy
@@ -174,33 +294,12 @@ function Read-Stable($File) {
     throw 'subor sa neda precitat (hra ho prave zapisuje)'
 }
 
-# --- Web ---
-
-function Invoke-Web([string]$Path, [byte[]]$Body, [bool]$Gzip) {
-    $headers = @{ Authorization = "Bearer $script:Key" }
-    $data = $Body
-    if ($Gzip) { $headers['Content-Encoding'] = 'gzip'; $data = Get-Gzip $Body }
-    try {
-        $r = Invoke-WebRequest -Uri ($Server + $Path) -Method Post -Body $data -Headers $headers -ContentType 'application/octet-stream' -UseBasicParsing -TimeoutSec 60
-        return [pscustomobject]@{ ok = $true; sent = $data.Length; data = ($r.Content | ConvertFrom-Json) }
-    } catch {
-        $code = 0
-        if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
-        $msg = $_.Exception.Message
-        if ($_.ErrorDetails -and $_.ErrorDetails.Message) {
-            # odpoved je UTF-8, PowerShell 5.1 ju precita ako Latin-1
-            $raw = [Text.Encoding]::UTF8.GetString([Text.Encoding]::GetEncoding(28591).GetBytes($_.ErrorDetails.Message))
-            try { $msg = ($raw | ConvertFrom-Json).error } catch { $msg = $raw }
-        }
-        return [pscustomobject]@{ ok = $false; code = $code; sent = $data.Length; error = $msg }
-    }
-}
-
 # --- Kontroly ---
 
-$script:Key = $null
+$script:ApiKey = $null   # kluc pre web (parameter -Key je len pre rucne zadanie)
 $script:Status = @{ niko = 'zatial nekontrolovane'; tsm = 'zatial nekontrolovane'; web = 'zatial bez spojenia'; lastHello = [datetime]::MinValue }
 $script:Shown = @{}
+$script:Tray = $null
 
 function Show-Notice([string]$Id, [string]$Text, [string]$Kind = 'Info') {
     if ($script:Shown[$Id]) { return }
@@ -226,7 +325,7 @@ function Invoke-Hello($Cfg) {
     if (-not $r.ok) {
         if ($r.code -eq 401 -or $r.code -eq 403) {
             $script:Status.web = 'kluc neplati (zruseny alebo uz nie si officer)'
-            Show-Notice 'key' 'Kluc neplati - vytvor si novy na webe (Officer -> Most) a spusti most s -Setup.' 'Warning'
+            Show-Notice 'key' 'Most uz nema povolenie od webu. Spusti ho znova z ponuky Start s -Setup alebo cez Spustit Most.cmd a povol ho na webe.' 'Warning'
         } else {
             $script:Status.web = "web nedostupny ($($r.code))"
         }
@@ -236,7 +335,7 @@ function Invoke-Hello($Cfg) {
     Clear-Notice 'key'
     $script:Status.web = "spojene ako $($r.data.user)"
     if ($r.data.latest -and [version]$r.data.latest -gt [version]$Version) {
-        Show-Notice 'update' "Na webe je nova verzia mosta ($($r.data.latest)). Stiahni ju na stranke Officer -> Most."
+        Show-Notice 'update' "Na webe je nova verzia mosta ($($r.data.latest)). Stiahni ZIP na stranke Officer -> Most a spusti Spustit Most.cmd."
     }
     if (-not $niko) { $script:Status.niko = 'subor NikoDruzina.lua sa nenasiel (addon este nezapisal - prihlas sa do hry)' }
     switch ($tsmState) {
@@ -299,11 +398,22 @@ function Invoke-Checks($Cfg, [bool]$Force) {
 
 # --- Start ---
 
+$serverArg = ''
+if ($Server -ne 'https://druzinaseveru.eu') { $serverArg = " -Server `"$Server`"" }
+
+# instalacia z rozbaleneho ZIP-u: kopia do %APPDATA% (stiahnuty priecinok sa potom moze zmazat) + ponuka Start
+if ($Install) {
+    if ($PSCommandPath -ne $InstallPath) { Copy-Item -Path $PSCommandPath -Destination $InstallPath -Force }
+    New-Shortcut $StartMenuLink
+    if (Test-Path $StartupLink) { New-Shortcut $StartupLink }
+    Write-Log "Nainstalovana verzia $Version do $InstallPath"
+}
+
 $cfg = Read-Config
-if ($Setup -or -not (Get-Key $cfg) -or -not (Test-WowDir $cfg.wow)) {
+if ($Setup -or $Key -or -not (Get-Key $cfg) -or -not (Test-WowDir $cfg.wow)) {
     if (-not (Invoke-Setup $cfg)) { exit 1 }
 }
-$script:Key = Get-Key $cfg
+$script:ApiKey = Get-Key $cfg
 
 if ($Once) {
     Invoke-Checks $cfg $true
@@ -311,25 +421,30 @@ if ($Once) {
     exit 0
 }
 
-# z konzoly sa most spusti znova bez okna (bezi v liste pri hodinach)
+# spustenie z instalacie alebo konzoly: bezi nainstalovana kopia bez okna (ikona pri hodinach)
 if (-not $Hidden) {
-    Start-Process (Join-Path $PSHOME 'powershell.exe') -ArgumentList "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Hidden" -WindowStyle Hidden
-    Write-Host 'Most bezi v liste pri hodinach (ikona Most Druziny Severu).'
+    $target = $PSCommandPath
+    if (Test-Path $InstallPath) { $target = $InstallPath }
+    Start-Process $PowerShell -ArgumentList "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$target`" -Hidden$serverArg" -WindowStyle Hidden
     exit 0
 }
 
 $created = $false
 $mutex = New-Object Threading.Mutex($true, 'Local\DruzinaSeveruMost', [ref]$created)
-if (-not $created) { exit 0 }   # uz bezi
+if (-not $created) {
+    Show-Message "Most uz bezi - jeho ikona je pri hodinach (mozno pod sipkou).`nNovu verziu spustis tak, ze ho cez ikonu ukoncis a spustis znova z ponuky Start." | Out-Null
+    exit 0
+}
 
 $script:Tray = New-Object Windows.Forms.NotifyIcon
-$script:Tray.Icon = [Drawing.Icon]::ExtractAssociatedIcon((Join-Path $PSHOME 'powershell.exe'))
+$script:Tray.Icon = [Drawing.Icon]::ExtractAssociatedIcon($PowerShell)
 $script:Tray.Text = $Title
 $script:Tray.Visible = $true
+$script:Uninstall = $false
 $menu = New-Object Windows.Forms.ContextMenuStrip
 $menu.Items.Add('Stav', $null, {
     $t = "Verzia $Version`nWeb: $($script:Status.web)`nNikoDruzina: $($script:Status.niko)`nTSM: $($script:Status.tsm)`nHra: $($cfg.wow)"
-    [Windows.Forms.MessageBox]::Show($t, $Title) | Out-Null
+    Show-Message $t | Out-Null
 }) | Out-Null
 $menu.Items.Add('Skontrolovat teraz', $null, { Invoke-Checks $cfg $true }) | Out-Null
 $menu.Items.Add('Otvorit log', $null, { Start-Process notepad.exe $LogFile }) | Out-Null
@@ -338,16 +453,37 @@ $auto = New-Object Windows.Forms.ToolStripMenuItem('Spustat s Windowsom')
 $auto.Checked = Test-Path $StartupLink
 $auto.add_Click({ Set-AutoStart (-not (Test-Path $StartupLink)); $auto.Checked = Test-Path $StartupLink })
 $menu.Items.Add($auto) | Out-Null
+$menu.Items.Add('Odinstalovat', $null, {
+    if ((Show-Message "Odinstalovat Most z tohto pocitaca?`n`nZmaze skratky, nastavenia a log a zrusi kluc na webe. Subory hry sa nemenia." 'YesNo') -ne 'Yes') { return }
+    $r = Invoke-Web '/api/bridge/bye' ([Text.Encoding]::UTF8.GetBytes('{}')) $false
+    if (-not $r.ok) { Write-Log "Zrusenie kluca na webe: chyba $($r.code) - zrus ho rucne na stranke Most" }
+    $script:Uninstall = $true
+    $script:Tray.Visible = $false
+    [Windows.Forms.Application]::Exit()
+}) | Out-Null
 $menu.Items.Add('Ukoncit', $null, { $script:Tray.Visible = $false; [Windows.Forms.Application]::Exit() }) | Out-Null
 $script:Tray.ContextMenuStrip = $menu
 
 Write-Log "Most $Version spusteny (hra: $($cfg.wow))"
+if (-not $cfg.welcomed) {
+    # len pri prvom spusteni, nie pri kazdom starte Windows
+    $script:Tray.ShowBalloonTip(8000, $Title, 'Most bezi. Ikona je tu pri hodinach (pravym klikom menu: stav, log, ukoncit).', 'Info')
+    Set-Prop $cfg 'welcomed' $true
+    Save-Config $cfg
+}
 Invoke-Checks $cfg $true
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 60000
 $timer.add_Tick({ Invoke-Checks $cfg $false })
 $timer.Start()
 [Windows.Forms.Application]::Run()
+$timer.Stop()
 $script:Tray.Dispose()
 $mutex.ReleaseMutex()
+if ($script:Uninstall) {
+    foreach ($f in @($StartupLink, $StartMenuLink)) { if (Test-Path $f) { Remove-Item $f -Force } }
+    Remove-Item -Path $Dir -Recurse -Force -ErrorAction SilentlyContinue
+    Show-Message 'Most je odinstalovany. Stiahnuty priecinok so skriptom mozes zmazat.' | Out-Null
+    exit 0
+}
 Write-Log 'Most ukonceny'

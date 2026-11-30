@@ -1,2 +1,3 @@
-# skript sa uklada bajt po bajte (SHA256 sa musi zhodovat s webom)
+# subory sa ukladaju bajt po bajte (SHA256 sa musi zhodovat s webom, .cmd potrebuje CRLF)
 *.ps1 -text
+*.cmd -text

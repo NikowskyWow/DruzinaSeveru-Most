@@ -6,9 +6,30 @@ Malý skript pre officerov gildy **Družina Severu** (WoW Forever). Beží na PC
 - **roster gildy** s rankami, ktorý addon officera zapíše pri odhlásení alebo `/reload` (web podľa neho nastaví roly na Discorde do minúty, Battle.net ukazuje zmeny asi o 15 minút neskôr),
 - **ceny z AH** z TSM desktop app (ak ju máš).
 
-Celý skript je jeden súbor [`DruzinaSeveru-Most.ps1`](DruzinaSeveru-Most.ps1), asi 350 riadkov PowerShellu, ktorý je súčasťou Windows. Pred spustením si ho pokojne celý prečítaj.
+V repozitári sú dva súbory:
+
+| Súbor | Čo to je |
+|---|---|
+| [`DruzinaSeveru-Most.ps1`](DruzinaSeveru-Most.ps1) | celý skript: asi 500 riadkov PowerShellu, ktorý je súčasťou Windows |
+| [`Spustit Most.cmd`](Spustit%20Most.cmd) | dva riadky, ktoré skript spustia dvojklikom |
+
+Oba si pred spustením pokojne celé prečítaj (pravý klik → Upraviť alebo Otvoriť v Poznámkovom bloku).
 
 ---
+
+## Inštalácia
+
+1. Na webe v **Officer → Most** stiahni `DruzinaSeveru-Most.zip`.
+2. Pravým klikom na ZIP vyber **Extrahovať všetko**.
+3. V rozbalenom priečinku dvakrát klikni na **`Spustit Most.cmd`**.
+   - Windows sa môže spýtať, či spustiť súbor z internetu. Potvrď.
+   - Ak sa ukáže modré okno **„Windows chránil váš počítač“**, klikni **Ďalšie informácie → Spustiť aj tak**. Skript nie je podpísaný certifikátom (ten stojí stovky eur ročne), preto Windows varuje.
+4. Most ukáže okno s kódom a otvorí web s tým istým kódom. Ak nie si na webe prihlásený, prihlás sa cez Discord. Over, že kód sedí, a klikni **Povoliť tento počítač**.
+5. Most sa spýta, či sa má spúšťať s Windowsom, a potom beží ako ikona pri hodinách.
+
+Pri prvom spustení sa skript skopíruje do `%APPDATA%\DruzinaSeveru` a pridá sa do ponuky Štart (**Most Druziny Severu**). Stiahnutý priečinok potom môžeš zmazať.
+
+**Nová verzia:** stiahni nový ZIP a znova dvakrát klikni na `Spustit Most.cmd`. Ak most práve beží, najprv ho ukonči cez ikonu.
 
 ## Čo skript robí a čo nie
 
@@ -34,69 +55,60 @@ Pri prvom spustení ešte nájde priečinok hry (z registra Windows alebo bežn�
 - nepracuje s heslami ani s Battle.net účtom,
 - neposiela nič inam.
 
-Každé odoslanie zapíše do logu (`%APPDATA%\DruzinaSeveru\most.log`, z ikony **Otvoriť log**).
+Okrem vlastného priečinka `%APPDATA%\DruzinaSeveru` (kópia skriptu, nastavenia, log) vytvorí len zástupcu v ponuke Štart. Ak to povolíš, aj zástupcu na spúšťanie s Windowsom.
 
-## Kľúč
+Každé odoslanie zapíše do logu (`%APPDATA%\DruzinaSeveru\most.log`, z ikony **Otvorit log**).
 
-Na webe si v **Officer → Most** vytvoríš osobný kľúč. Kľúč:
+## Povolenie a kľúč
+
+Pri povolení na webe vznikne pre tento počítač osobný kľúč. Skript si ho vyzdvihne sám, takže ho nikto nekopíruje. Kľúč:
 
 - smie **len nahrávať**: EPGP ani nič iné ním prečítať nejde,
 - prestane platiť, keď stratíš officerskú rolu,
-- ktorýkoľvek officer ho na webe môže kedykoľvek zrušiť.
+- ktorýkoľvek officer ho na webe v **Officer → Most** môže kedykoľvek zrušiť.
 
 Skript ho uloží zašifrovaný cez Windows (DPAPI): prečíta ho len tvoj účet na tomto PC.
 
-## Inštalácia
-
-1. Stiahni `DruzinaSeveru-Most.ps1` (z webu v **Officer → Most** alebo z tohto repozitára) do vlastného priečinka, napríklad `Dokumenty\Most`.
-2. **Over, že máš presne ten súbor.** V PowerShelli v tom priečinku spusti:
-
-   ```powershell
-   Get-FileHash DruzinaSeveru-Most.ps1
-   ```
-
-   SHA256 sa musí zhodovať s tým, ktorý je na webe v **Officer → Most**.
-3. Na webe si vytvor kľúč.
-4. Spusti skript:
-
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File DruzinaSeveru-Most.ps1
-   ```
-
-   Pri prvom spustení si vypýta kľúč, nájde priečinok WoW Forever a ponúkne spúšťanie s Windowsom. Potom beží ako ikona pri hodinách.
-
-`-ExecutionPolicy Bypass` platí len pre toto jedno spustenie a nastavenia Windowsu nemení. Skript nie je podpísaný certifikátom (ten stojí stovky eur ročne), preto ho Windows inak nespustí.
-
 ## Ikona pri hodinách
+
+Pravým klikom na ikonu:
 
 | Položka | Čo robí |
 |---|---|
 | **Stav** | ukáže, či je spojenie s webom v poriadku a či skript našiel súbory |
-| **Skontrolovať teraz** | pošle zmeny hneď, bez čakania |
-| **Otvoriť log** | zoznam všetkých odoslaní |
-| **Otvoriť stránku Most** | otvorí web |
-| **Spúšťať s Windowsom** | zapne alebo vypne automatické spúšťanie |
-| **Ukončiť** | zastaví skript |
+| **Skontrolovat teraz** | pošle zmeny hneď, bez čakania |
+| **Otvorit log** | zoznam všetkých odoslaní |
+| **Otvorit stranku Most** | otvorí web |
+| **Spustat s Windowsom** | zapne alebo vypne automatické spúšťanie |
+| **Odinstalovat** | odstráni most z tohto počítača (pozri nižšie) |
+| **Ukoncit** | zastaví most, spustíš ho znova z ponuky Štart |
 
 Ak na PC chýba TSM desktop app, skript ťa raz upozorní. EPGP a roster posiela ďalej, len ceny nie.
 
-## Ďalšie možnosti spustenia
-
-```powershell
-# znova zadať kľúč alebo priečinok hry
-powershell -ExecutionPolicy Bypass -File DruzinaSeveru-Most.ps1 -Setup
-
-# jedna kontrola bez ikony, výsledok sa vypíše
-powershell -ExecutionPolicy Bypass -File DruzinaSeveru-Most.ps1 -Once
-```
-
 ## Odinštalovanie
 
-1. Ukonči skript z ikony (**Ukončiť**).
-2. Zmaž súbor `DruzinaSeveru-Most.ps1`.
-3. Zmaž priečinok `%APPDATA%\DruzinaSeveru`. Sú v ňom nastavenia, zašifrovaný kľúč a log.
-4. Ak si zapol spúšťanie s Windowsom, zmaž aj zástupcu *Most Druziny Severu* v priečinku `shell:startup`, alebo to predtým vypni z ikony.
-5. Na webe zruš svoj kľúč v **Officer → Most**.
+Ikona pri hodinach → **Odinstalovat**. Most:
+
+- zmaže zástupcov v ponuke Štart a pri spustení Windows,
+- zmaže priečinok `%APPDATA%\DruzinaSeveru` (kópiu skriptu, nastavenia, kľúč a log),
+- zruší svoj kľúč na webe.
+
+Súbory hry sa nemenia.
+
+## Pre pokročilých
+
+```powershell
+# jedna kontrola bez ikony, výsledok sa vypíše
+powershell -ExecutionPolicy Bypass -File DruzinaSeveru-Most.ps1 -Once
+
+# znova povoliť na webe alebo znova nájsť priečinok hry
+powershell -ExecutionPolicy Bypass -File DruzinaSeveru-Most.ps1 -Setup
+
+# bez prehliadača: kľúč vytvorený ručne na webe (Officer -> Most -> Pre pokročilých)
+powershell -ExecutionPolicy Bypass -File DruzinaSeveru-Most.ps1 -Key <kluc>
+```
+
+Na overenie, že máš presne ten súbor ako na webe, spusti `Get-FileHash DruzinaSeveru-Most.ps1`. SHA256 musí sedieť s hodnotou na webe v **Officer → Most → Pre pokročilých**.
 
 ## Licencia
 
