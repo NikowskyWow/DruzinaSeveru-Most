@@ -6,7 +6,10 @@
 #      Posle ho, ked sa zmeni.
 #   2. Cita ceny z TSM desktop app: Interface\AddOns\TradeSkillMaster_AppHelper\AppData.lua.
 #      Posle ich, len ked su novsie nez tie, co uz web ma (posle ich jeden officer, nie vsetci).
-#   3. Raz za 5 minut povie webu svoju verziu a ci najde oba subory (vidia to officeri na stranke Most).
+#   3. Cita ceny z addonu Auctionator: WTF\Account\<ucet>\SavedVariables\Auctionator.lua.
+#      Z neho posle LEN cenovu databazu a cas posledneho velkeho skenu (nie historiu predajov, zoznamy ani nastavenia),
+#      a len ked je sken novsi nez ten, co uz web ma.
+#   4. Raz za 5 minut povie webu svoju verziu a ktore subory nasiel (vidia to officeri na stranke Most).
 # Do priecinka WoW nic nezapisuje, iny subor neotvara, hesla ani Battle.net ucet nepouziva.
 # Posiela len na adresu nizsie ($Server). Kazde odoslanie zapise do logu (menu ikony -> Otvorit log).
 #
@@ -22,7 +25,7 @@
 
 param([switch]$Install, [switch]$Setup, [switch]$Once, [switch]$Hidden, [string]$Key = '', [string]$Server = 'https://druzinaseveru.eu')
 
-$Version = '1.1.0'
+$Version = '1.2.0'
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -281,6 +284,38 @@ function Get-TsmTime($File) {
     return $max
 }
 
+function Get-AucFile([string]$Wow) {
+    $files = @(Get-ChildItem -Path (Join-Path $Wow 'WTF\Account\*\SavedVariables\Auctionator.lua') -ErrorAction SilentlyContinue)
+    if (-not $files.Count) { return $null }
+    return $files | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+}
+
+# Cas posledneho velkeho skenu Auctionatora (unix sekundy), 0 = ziadny
+function Get-AucScan([string]$Text) {
+    $max = 0
+    foreach ($m in [regex]::Matches($Text, '\["TimeOfLast(?:Browse|Replicate|GetAll)Scan"\] = (\d+)')) {
+        $t = [long]$m.Groups[1].Value
+        if ($t -gt $max) { $max = $t }
+    }
+    return $max
+}
+
+# Z Auctionator.lua len cenova databaza + cas skenu; historia predajov, nakupne zoznamy a nastavenia sa neposielaju
+function Get-AucPrices([byte[]]$Bytes, [long]$Scan) {
+    $latin = [Text.Encoding]::GetEncoding(28591)
+    $text = $latin.GetString($Bytes)
+    $start = $text.IndexOf("AUCTIONATOR_PRICE_DATABASE = {")
+    if ($start -lt 0) { return $null }
+    $end = $text.IndexOf("`nAUCTIONATOR_", $start + 10)
+    if ($end -lt 0) { $end = $text.Length }
+    $head = $latin.GetBytes("AUCTIONATOR_SAVEDVARS = {`n[`"TimeOfLastBrowseScan`"] = $Scan,`n}`n")
+    $len = $end - $start
+    $out = New-Object byte[] ($head.Length + $len)
+    [Array]::Copy($head, 0, $out, 0, $head.Length)
+    [Array]::Copy($Bytes, $start, $out, $head.Length, $len)
+    return ,$out
+}
+
 # Subor, ktory hra prave zapisuje, moze byt zamknuty: precitat az ked je zapis hotovy
 function Read-Stable($File) {
     for ($i = 0; $i -lt 5; $i++) {
@@ -297,7 +332,7 @@ function Read-Stable($File) {
 # --- Kontroly ---
 
 $script:ApiKey = $null   # kluc pre web (parameter -Key je len pre rucne zadanie)
-$script:Status = @{ niko = 'zatial nekontrolovane'; tsm = 'zatial nekontrolovane'; web = 'zatial bez spojenia'; lastHello = [datetime]::MinValue }
+$script:Status = @{ niko = 'zatial nekontrolovane'; tsm = 'zatial nekontrolovane'; auc = 'zatial nekontrolovane'; web = 'zatial bez spojenia'; lastHello = [datetime]::MinValue }
 $script:Shown = @{}
 $script:Tray = $null
 
@@ -318,8 +353,16 @@ function Invoke-Hello($Cfg) {
         $tsmState = 'stale'
         if ($tsmAt -gt 0 -and ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $tsmAt) -lt 6 * 3600) { $tsmState = 'ok' }
     }
+    $auc = Get-AucFile $Cfg.wow
+    $aucState = 'missing'; $aucAt = 0; $aucBytes = $null
+    if ($auc) {
+        $aucBytes = Read-Stable $auc
+        $aucAt = Get-AucScan ([Text.Encoding]::GetEncoding(28591).GetString($aucBytes))
+        $aucState = 'noscan'
+        if ($aucAt -gt 0) { $aucState = 'ok' }
+    }
     $accounts = @(Get-ChildItem -Path (Join-Path $Cfg.wow 'WTF\Account\*\SavedVariables\NikoDruzina.lua') -ErrorAction SilentlyContinue).Count
-    $body = @{ version = $Version; wow = $true; niko = @{ found = [bool]$niko; accounts = $accounts }; tsm = @{ state = $tsmState; at = $tsmAt } } | ConvertTo-Json -Compress
+    $body = @{ version = $Version; wow = $true; niko = @{ found = [bool]$niko; accounts = $accounts }; tsm = @{ state = $tsmState; at = $tsmAt }; auc = @{ state = $aucState; at = $aucAt } } | ConvertTo-Json -Compress
     $r = Invoke-Web '/api/bridge/hello' ([Text.Encoding]::UTF8.GetBytes($body)) $false
     $script:Status.lastHello = Get-Date
     if (-not $r.ok) {
@@ -340,12 +383,14 @@ function Invoke-Hello($Cfg) {
     if (-not $niko) { $script:Status.niko = 'subor NikoDruzina.lua sa nenasiel (addon este nezapisal - prihlas sa do hry)' }
     switch ($tsmState) {
         'missing' {
-            $script:Status.tsm = 'chyba TSM desktop app (TradeSkillMaster_AppHelper)'
-            Show-Notice 'tsm' 'Na tomto PC chyba TSM desktop app - ceny z AH sa z neho neposielaju (EPGP a roster idu dalej). Nainstaluj ju z tradeskillmaster.com.' 'Warning'
+            $script:Status.tsm = 'TSM desktop app nie je (TradeSkillMaster_AppHelper)'
+            if ($aucState -eq 'missing') {
+                Show-Notice 'prices' 'Na tomto PC nie je TSM desktop app ani Auctionator - ceny z AH sa z neho neposielaju (EPGP a roster idu dalej).' 'Warning'
+            }
         }
         'stale' {
             $script:Status.tsm = 'ceny TSM su starsie nez 6 h (bezi TSM desktop app?)'
-            Show-Notice 'tsmstale' 'Ceny TSM su starsie nez 6 hodin - spusti TSM desktop app, nech ich obnovuje.' 'Warning'
+            if ($aucState -ne 'ok') { Show-Notice 'tsmstale' 'Ceny TSM su starsie nez 6 hodin - spusti TSM desktop app, nech ich obnovuje.' 'Warning' }
         }
         'ok' {
             Clear-Notice 'tsmstale'
@@ -357,6 +402,21 @@ function Invoke-Hello($Cfg) {
                 else { Write-Log "TSM ceny: chyba $($u.code) $($u.error)" }
             }
             $script:Status.tsm = 'ceny TSM v poriadku (' + [DateTimeOffset]::FromUnixTimeSeconds($tsmAt).LocalDateTime.ToString('HH:mm') + ')'
+        }
+    }
+    switch ($aucState) {
+        'missing' { $script:Status.auc = 'Auctionator nie je' }
+        'noscan' { $script:Status.auc = 'Auctionator zatial nespravil velky sken' }
+        'ok' {
+            $when = [DateTimeOffset]::FromUnixTimeSeconds($aucAt).LocalDateTime.ToString('d.M. HH:mm')
+            $script:Status.auc = "posledny velky sken $when"
+            $webAuc = 0
+            if ($r.data.aucAt) { $webAuc = [DateTimeOffset]::Parse($r.data.aucAt).ToUnixTimeSeconds() }
+            if ($aucAt -gt $webAuc) {
+                $u = Invoke-Web '/api/bridge/auc' (Get-AucPrices $aucBytes $aucAt) $true
+                if ($u.ok) { Write-Log ("Auctionator (sken {0}) odoslany ({1} KB): {2}, itemov {3}" -f $when, [math]::Round($u.sent / 1KB), $u.data.status, $u.data.items) }
+                else { Write-Log "Auctionator: chyba $($u.code) $($u.error)" }
+            }
         }
     }
 }
@@ -417,7 +477,7 @@ $script:ApiKey = Get-Key $cfg
 
 if ($Once) {
     Invoke-Checks $cfg $true
-    Write-Host "Web: $($script:Status.web)`nNikoDruzina: $($script:Status.niko)`nTSM: $($script:Status.tsm)"
+    Write-Host "Web: $($script:Status.web)`nNikoDruzina: $($script:Status.niko)`nTSM: $($script:Status.tsm)`nAuctionator: $($script:Status.auc)"
     exit 0
 }
 
@@ -443,7 +503,7 @@ $script:Tray.Visible = $true
 $script:Uninstall = $false
 $menu = New-Object Windows.Forms.ContextMenuStrip
 $menu.Items.Add('Stav', $null, {
-    $t = "Verzia $Version`nWeb: $($script:Status.web)`nNikoDruzina: $($script:Status.niko)`nTSM: $($script:Status.tsm)`nHra: $($cfg.wow)"
+    $t = "Verzia $Version`nWeb: $($script:Status.web)`nNikoDruzina: $($script:Status.niko)`nTSM: $($script:Status.tsm)`nAuctionator: $($script:Status.auc)`nHra: $($cfg.wow)"
     Show-Message $t | Out-Null
 }) | Out-Null
 $menu.Items.Add('Skontrolovat teraz', $null, { Invoke-Checks $cfg $true }) | Out-Null
