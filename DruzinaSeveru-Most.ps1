@@ -11,8 +11,9 @@
 #      a len ked je sken novsi nez ten, co uz web ma.
 #   4. Raz za 5 minut povie webu svoju verziu a ktore subory nasiel (vidia to officeri na stranke Most).
 #   5. Raidy pre addon (1.3.0): drzi u webu jednu otvorenu poziadavku, web odpovie hned po zmene raidu
-#      (prihlaska, roster). Hotovy subor zapise do Interface\AddOns\NikoDruzina\RaidData.lua. Len officer
+#      (prihlaska, roster). Data zapise do Interface\AddOns\NikoDruzina\RaidData.lua. Len officer
 #      v ranku Herkonungr, Jarl alebo Hersir (overuje web). Hra subor nacita pri prihlaseni alebo /reload.
+#      Od 1.5.0 web posiela len data (JSON) a Lua subor zapise most sam (ziadny kod zo servera).
 # Do priecinka WoW zapisuje len ten jeden subor (RaidData.lua), iny subor neotvara, hesla ani Battle.net ucet nepouziva.
 # Posiela len na adresu nizsie ($Server). Kazde odoslanie zapise do logu (menu ikony -> Otvorit log).
 #
@@ -20,6 +21,8 @@
 # prida sa do ponuky Start a pri prvom spusteni otvori web, kde ho officer povoli (parovanie, ziadne kopirovanie kluca).
 # 1.4.0: spusta sa s Windowsom (vypnut sa da v menu ikony), bez okna aj vo Windows Terminal (cez conhost --headless)
 # a pri hodinach ma ikonu Druziny Severu (most.ico vedla skriptu).
+# 1.5.0: siet bezi na pozadi (ikona nezamrzne), Znova sparovat s webom v menu, kazda kontrola zvlast,
+# nastavenia sa zapisuju bezpecne (cez docasny subor), len HTTPS.
 # V %APPDATA%\DruzinaSeveru su aj nastavenia a log; kluc je zasifrovany cez Windows (precita ho len tvoj ucet na tomto PC).
 # Odinstalovanie: ikona pri hodinach -> Odinstalovat (zmaze skratky, nastavenia a zrusi kluc na webe).
 #
@@ -27,13 +30,33 @@
 #   -Setup     znova sparovat s webom a najst priecinok hry
 #   -Once      jedna kontrola bez ikony (vypise vysledok)
 #   -Key <k>   kluc z webu namiesto parovania (Officer -> Most -> Kluc rucne)
+#   -Worker    len vnutorne: vlakno na pozadi (spusta ho most sam)
 
-param([switch]$Install, [switch]$Setup, [switch]$Once, [switch]$Hidden, [string]$Key = '', [string]$Server = 'https://druzinaseveru.eu')
+param([switch]$Install, [switch]$Setup, [switch]$Once, [switch]$Hidden, [string]$Key = '', [string]$Server = 'https://druzinaseveru.eu', [string]$Worker = '')
 
-$Version = '1.4.0'
+$Version = '1.5.0'
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing, System.Net.Http
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+
+# Len HTTPS (kluc ide v hlavicke). Vynimka: lokalny testovaci web.
+$Server = $Server.TrimEnd('/')
+if ($Server -notmatch '^https://' -and $Server -notmatch '^http://(127\.0\.0\.1|localhost)(:\d+)?$') {
+    [Windows.Forms.MessageBox]::Show("Most posiela data len cez HTTPS ($Server nie je povoleny).", 'Most Druziny Severu') | Out-Null
+    exit 1
+}
+
+# Spolocny stav ikony a vlakien na pozadi (vlakno ho dostane od ikony, pozri Start-Worker)
+if (-not $MostShared) {
+    $MostShared = [hashtable]::Synchronized(@{
+        stop = $false; checkNow = $false; keyBad = $false; apiKey = $null; cfg = $null
+        lock = New-Object Object
+        shown = [hashtable]::Synchronized(@{})
+        notices = New-Object 'Collections.Concurrent.ConcurrentQueue[object]'
+        status = [hashtable]::Synchronized(@{ niko = 'zatial nekontrolovane'; tsm = 'zatial nekontrolovane'; auc = 'zatial nekontrolovane'; raids = 'zatial nekontrolovane'; web = 'zatial bez spojenia'; lastHello = [datetime]::MinValue })
+    })
+}
+$script:Status = $MostShared.status
 
 $Dir = Join-Path $env:APPDATA 'DruzinaSeveru'
 $ConfigFile = Join-Path $Dir 'most.json'
@@ -51,11 +74,15 @@ New-Item -ItemType Directory -Force -Path $Dir | Out-Null
 
 # --- Log a nastavenia ---
 
+# Log a nastavenia zapisuje ikona aj vlakna na pozadi: vzdy len jeden naraz (zamok)
 function Write-Log([string]$Text) {
     $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Text
     if ($Once) { Write-Host $line }
-    if ((Test-Path $LogFile) -and (Get-Item $LogFile).Length -gt 1MB) { Move-Item $LogFile "$LogFile.old" -Force }
-    Add-Content -Path $LogFile -Value $line -Encoding UTF8
+    [Threading.Monitor]::Enter($MostShared.lock)
+    try {
+        if ((Test-Path $LogFile) -and (Get-Item $LogFile).Length -gt 1MB) { Move-Item $LogFile "$LogFile.old" -Force }
+        Add-Content -Path $LogFile -Value $line -Encoding UTF8
+    } catch { } finally { [Threading.Monitor]::Exit($MostShared.lock) }
 }
 
 function Read-Config {
@@ -63,8 +90,14 @@ function Read-Config {
     return [pscustomobject]@{}
 }
 
+# Najprv do docasneho suboru, potom vymena: preruseny zapis nepokazi nastavenia (ani kluc)
 function Save-Config($Cfg) {
-    $Cfg | ConvertTo-Json | Set-Content -Path $ConfigFile -Encoding UTF8
+    [Threading.Monitor]::Enter($MostShared.lock)
+    try {
+        $tmp = "$ConfigFile.tmp"
+        [IO.File]::WriteAllText($tmp, ($Cfg | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
+        if (Test-Path $ConfigFile) { [IO.File]::Replace($tmp, $ConfigFile, $null) } else { [IO.File]::Move($tmp, $ConfigFile) }
+    } finally { [Threading.Monitor]::Exit($MostShared.lock) }
 }
 
 function Set-Prop($Obj, [string]$Name, $Value) {
@@ -172,13 +205,15 @@ function Get-Gzip([byte[]]$Bytes) {
     return ,$ms.ToArray()   # ciarka: pole bajtov vratit cele, nie po prvkoch
 }
 
-function Invoke-Web([string]$Path, [byte[]]$Body, [bool]$Gzip) {
-    $headers = @{ Authorization = "Bearer $script:ApiKey" }
+function Invoke-Web([string]$Path, [byte[]]$Body, [bool]$Gzip, [int]$TimeoutSec = 60) {
+    $headers = @{ Authorization = "Bearer $($MostShared.apiKey)" }
     $data = $Body
     if ($Gzip) { $headers['Content-Encoding'] = 'gzip'; $data = Get-Gzip $Body }
     try {
-        $r = Invoke-WebRequest -Uri ($Server + $Path) -Method Post -Body $data -Headers $headers -ContentType 'application/octet-stream' -UseBasicParsing -TimeoutSec 60
-        return [pscustomobject]@{ ok = $true; sent = $data.Length; data = ($r.Content | ConvertFrom-Json) }
+        $r = Invoke-WebRequest -Uri ($Server + $Path) -Method Post -Body $data -Headers $headers -ContentType 'application/octet-stream' -UseBasicParsing -TimeoutSec $TimeoutSec
+        # odpoved je UTF-8 (mena s diakritikou), PowerShell 5.1 by ju mohol citat inak
+        $text = [Text.Encoding]::UTF8.GetString($r.RawContentStream.ToArray())
+        return [pscustomobject]@{ ok = $true; sent = $data.Length; data = ($text | ConvertFrom-Json) }
     } catch {
         $e = Get-WebError $_
         $e | Add-Member -NotePropertyName sent -NotePropertyValue $data.Length
@@ -205,6 +240,11 @@ function Invoke-Pairing {
     }
     $p = $start.data
     $script:PairKey = $null
+    # prehliadac otvori len stranku webu, s ktorym most hovori
+    if (-not ([string]$p.url).StartsWith("$Server/")) {
+        Show-Message "Web vratil neocakavanu adresu na parovanie. Most ju neotvori." | Out-Null
+        return $null
+    }
 
     $form = New-Object Windows.Forms.Form
     $form.Text = $Title
@@ -363,18 +403,16 @@ function Read-Stable($File) {
 
 # --- Kontroly ---
 
-$script:ApiKey = $null   # kluc pre web (parameter -Key je len pre rucne zadanie)
-$script:Status = @{ niko = 'zatial nekontrolovane'; tsm = 'zatial nekontrolovane'; auc = 'zatial nekontrolovane'; raids = 'zatial nekontrolovane'; web = 'zatial bez spojenia'; lastHello = [datetime]::MinValue }
-$script:Shown = @{}
 $script:Tray = $null
 
+# Oznam (bublina pri ikone): vlakno na pozadi ho len zaradi, ukaze ho ikona. Kazdy oznam raz, kym sa nezrusi.
 function Show-Notice([string]$Id, [string]$Text, [string]$Kind = 'Info') {
-    if ($script:Shown[$Id]) { return }
-    $script:Shown[$Id] = $true
+    if ($MostShared.shown[$Id]) { return }
+    $MostShared.shown[$Id] = $true
     Write-Log $Text
-    if ($script:Tray) { $script:Tray.ShowBalloonTip(8000, $Title, $Text, $Kind) }
+    $MostShared.notices.Enqueue([pscustomobject]@{ text = $Text; kind = $Kind })
 }
-function Clear-Notice([string]$Id) { $script:Shown.Remove($Id) }
+function Clear-Notice([string]$Id) { $MostShared.shown.Remove($Id) }
 
 function Invoke-Hello($Cfg) {
     $niko = Get-NikoFile $Cfg.wow
@@ -388,10 +426,12 @@ function Invoke-Hello($Cfg) {
     $auc = Get-AucFile $Cfg.wow
     $aucState = 'missing'; $aucAt = 0; $aucBytes = $null
     if ($auc) {
-        $aucBytes = Read-Stable $auc
-        $aucAt = Get-AucScan ([Text.Encoding]::GetEncoding(28591).GetString($aucBytes))
-        $aucState = 'noscan'
-        if ($aucAt -gt 0) { $aucState = 'ok' }
+        try {
+            $aucBytes = Read-Stable $auc
+            $aucAt = Get-AucScan ([Text.Encoding]::GetEncoding(28591).GetString($aucBytes))
+            $aucState = 'noscan'
+            if ($aucAt -gt 0) { $aucState = 'ok' }
+        } catch { Write-Log "Auctionator.lua: $($_.Exception.Message)"; $aucState = 'missing' }
     }
     $accounts = @(Get-ChildItem -Path (Join-Path $Cfg.wow 'WTF\Account\*\SavedVariables\NikoDruzina.lua') -ErrorAction SilentlyContinue).Count
     $body = @{ version = $Version; wow = $true; niko = @{ found = [bool]$niko; accounts = $accounts }; tsm = @{ state = $tsmState; at = $tsmAt }; auc = @{ state = $aucState; at = $aucAt } } | ConvertTo-Json -Compress
@@ -399,8 +439,7 @@ function Invoke-Hello($Cfg) {
     $script:Status.lastHello = Get-Date
     if (-not $r.ok) {
         if ($r.code -eq 401 -or $r.code -eq 403) {
-            $script:Status.web = 'kluc neplati (zruseny alebo uz nie si officer)'
-            Show-Notice 'key' 'Most uz nema povolenie od webu. Spusti ho znova z ponuky Start s -Setup alebo cez Spustit Most.cmd a povol ho na webe.' 'Warning'
+            Set-KeyBad
         } else {
             $script:Status.web = "web nedostupny ($($r.code))"
         }
@@ -408,12 +447,13 @@ function Invoke-Hello($Cfg) {
         return
     }
     Clear-Notice 'key'
+    $MostShared.keyBad = $false
     $script:Status.web = "spojene ako $($r.data.user)"
     if ($r.data.latest -and [version]$r.data.latest -gt [version]$Version) {
         Show-Notice 'update' "Na webe je nova verzia mosta ($($r.data.latest)). Stiahni ZIP na stranke Officer -> Most a spusti Spustit Most.cmd."
     }
     if (-not $niko) { $script:Status.niko = 'subor NikoDruzina.lua sa nenasiel (addon este nezapisal - prihlas sa do hry)' }
-    switch ($tsmState) {
+    try { switch ($tsmState) {
         'missing' {
             $script:Status.tsm = 'TSM desktop app nie je (TradeSkillMaster_AppHelper)'
             if ($aucState -eq 'missing') {
@@ -435,8 +475,8 @@ function Invoke-Hello($Cfg) {
             }
             $script:Status.tsm = 'ceny TSM v poriadku (' + [DateTimeOffset]::FromUnixTimeSeconds($tsmAt).LocalDateTime.ToString('HH:mm') + ')'
         }
-    }
-    switch ($aucState) {
+    } } catch { Write-Log "TSM ceny: chyba $($_.Exception.Message)" }
+    try { switch ($aucState) {
         'missing' { $script:Status.auc = 'Auctionator nie je' }
         'noscan' { $script:Status.auc = 'Auctionator zatial nespravil velky sken' }
         'ok' {
@@ -450,7 +490,7 @@ function Invoke-Hello($Cfg) {
                 else { Write-Log "Auctionator: chyba $($u.code) $($u.error)" }
             }
         }
-    }
+    } } catch { Write-Log "Auctionator: chyba $($_.Exception.Message)" }
 }
 
 function Invoke-NikoCheck($Cfg) {
@@ -479,12 +519,59 @@ function Invoke-NikoCheck($Cfg) {
     $script:Status.niko = 'odoslane ' + (Get-Date -Format 'HH:mm') + ", $ep, roster $ro"
 }
 
-# --- Raidy pre addon (1.3.0) ---
+# --- Raidy pre addon (1.3.0, od 1.5.0 bezpecne) ---
 # Jedna otvorena poziadavka (long polling): web odpovie hned po zmene raidu, inak asi o 45 s "nic nove".
-# Bezi na pozadi (HttpClient), casovac kazdu sekundu len pozrie, ci uz prisla odpoved: ikona nezamrzne.
-$script:RaidClient = $null
-$script:RaidTask = $null
-$script:RaidPauseUntil = [datetime]::MinValue
+# 1.5.0: web posiela len data (JSON), Lua subor zapise most sam: len tabulky, cisla, true/false a texty
+# s escapovanim. Akykolvek kod zo servera sa tak do hry nedostane, aj keby web niekto zneuzil.
+
+$LuaKey = '^[A-Za-z_][A-Za-z0-9_]{0,40}$'
+$Invariant = [Globalization.CultureInfo]::InvariantCulture
+
+function ConvertTo-LuaString([string]$Text) {
+    if ($Text.Length -gt 4000) { $Text = $Text.Substring(0, 4000) }
+    $s = $Text.Replace('\', '\\').Replace('"', '\"')
+    if ([regex]::IsMatch($s, '[\x00-\x1f\x7f]')) {
+        $s = [regex]::Replace($s, '[\x00-\x1f\x7f]', { param($m) '\' + ([int][char]$m.Value).ToString('000') })
+    }
+    return '"' + $s + '"'
+}
+
+# Hodnota z JSON -> Lua: len tabulky, cisla, true/false a texty. Iny typ alebo prilis hlboke data = chyba (nic sa nezapise).
+function ConvertTo-LuaValue($Value, [int]$Depth = 0) {
+    if ($Depth -gt 10) { throw 'data su prilis hlboke' }
+    if ($null -eq $Value) { return 'nil' }
+    if ($Value -is [bool]) { if ($Value) { return 'true' } else { return 'false' } }
+    if ($Value -is [string]) { return ConvertTo-LuaString $Value }
+    if ($Value -is [int] -or $Value -is [long] -or $Value -is [decimal]) { return $Value.ToString($Invariant) }
+    if ($Value -is [double]) {
+        if ([double]::IsNaN($Value) -or [double]::IsInfinity($Value)) { throw 'neplatne cislo' }
+        return $Value.ToString('R', $Invariant)
+    }
+    if ($Value -is [Collections.IList]) {
+        $items = foreach ($x in $Value) { ConvertTo-LuaValue $x ($Depth + 1) }
+        return '{' + (@($items) -join ',') + '}'
+    }
+    if ($Value -is [Management.Automation.PSCustomObject]) {
+        $parts = foreach ($p in $Value.PSObject.Properties) {
+            if ($p.Name -notmatch $LuaKey) { throw "neplatny kluc v datach: $($p.Name)" }
+            if ($null -ne $p.Value) { $p.Name + '=' + (ConvertTo-LuaValue $p.Value ($Depth + 1)) }
+        }
+        return '{' + (@($parts) -join ',') + '}'
+    }
+    throw "neocakavany typ v datach: $($Value.GetType().Name)"
+}
+
+# Cely subor RaidData.lua z dat webu (raids, crafters, progress); prvy riadok nesie odtlacok pre dalsiu poziadavku
+function ConvertTo-RaidFile([string]$V, $Data) {
+    if ($V -notmatch '^[0-9a-f]{1,40}$') { throw 'neplatny odtlacok dat' }
+    $out = New-Object Text.StringBuilder
+    [void]$out.Append("-- v = `"$V`"`n-- Zapisal Most Druziny Severu z dat druzinaseveru.eu. Needitovat, prepise sa pri dalsej zmene.`n")
+    foreach ($pair in @(@('raids', 'NikoDruzinaRaidData'), @('crafters', 'NikoDruzinaCraftData'), @('progress', 'NikoDruzinaProgressData'))) {
+        $part = $Data.($pair[0])
+        if ($null -ne $part) { [void]$out.Append($pair[1] + ' = ' + (ConvertTo-LuaValue $part) + "`n") }
+    }
+    return $out.ToString()
+}
 
 function Get-RaidFile([string]$Wow) {
     $addon = Join-Path $Wow 'Interface\AddOns\NikoDruzina'
@@ -506,91 +593,115 @@ function Write-RaidFile([string]$File, [string]$Text) {
     Move-Item -Path $tmp -Destination $File -Force
 }
 
-function Start-RaidPoll($Cfg) {
-    if ($script:RaidTask -or (Get-Date) -lt $script:RaidPauseUntil) { return }
+# Jedno kolo: poziadavka (s $Wait caka na zmenu az ~45 s, bez neho odpovie hned), pri zmene zapise subor. Vrati, kolko sekund pockat pred dalsim kolom.
+function Invoke-RaidRound($Cfg, [bool]$Wait = $true) {
     $file = Get-RaidFile $Cfg.wow
-    if (-not $file) { $script:Status.raids = 'addon NikoDruzina nie je v hre'; $script:RaidPauseUntil = (Get-Date).AddMinutes(5); return }
-    if (-not $script:RaidClient) {
-        $script:RaidClient = New-Object System.Net.Http.HttpClient
-        $script:RaidClient.Timeout = [TimeSpan]::FromSeconds(90)
+    if (-not $file) { $script:Status.raids = 'addon NikoDruzina nie je v hre'; return 300 }
+    $since = $null
+    if ($Wait) { $since = Get-RaidSince $file }
+    $body = @{ format = 'json' }
+    if ($since) { $body.since = $since }
+    $r = Invoke-Web '/api/bridge/raids' ([Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json -Compress))) $false 90
+    if (-not $r.ok) {
+        $script:Status.raids = "web nedostupny ($($r.code)), skusim znova"
+        if ($r.code -eq 401 -or $r.code -eq 403) { Set-KeyBad; return 300 }
+        return 30
     }
-    $since = Get-RaidSince $file
-    $body = '{}'
-    if ($since) { $body = '{"since":"' + $since + '"}' }
-    $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Post, ($Server + '/api/bridge/raids'))
-    $req.Headers.Add('Authorization', "Bearer $script:ApiKey")
-    $req.Content = New-Object System.Net.Http.StringContent($body, [Text.Encoding]::UTF8, 'application/json')
-    $script:RaidTask = $script:RaidClient.SendAsync($req)
-}
-
-# Volat casto (casovac 1 s): spracuje hotovu odpoved a hned zacne dalsie cakanie
-function Invoke-RaidPoll($Cfg) {
-    try {
-        if (-not $script:RaidTask) { Start-RaidPoll $Cfg; return }
-        if (-not $script:RaidTask.IsCompleted) { return }
-        $task = $script:RaidTask
-        $script:RaidTask = $null
-        if ($task.IsFaulted -or $task.IsCanceled) {
-            $script:Status.raids = 'web nedostupny, skusim znova o 30 s'
-            $script:RaidPauseUntil = (Get-Date).AddSeconds(30)
-            return
-        }
-        $res = $task.Result
-        $code = [int]$res.StatusCode
-        $text = $res.Content.ReadAsStringAsync().Result
-        if ($code -ne 200) {
-            $script:Status.raids = "chyba webu ($code)"
-            $script:RaidPauseUntil = (Get-Date).AddSeconds(60)
-            Write-Log "Raidy: chyba $code"
-            return
-        }
-        $data = $text | ConvertFrom-Json
-        if (-not $data.ok) {
-            # officer bez ranku Herkonungr/Jarl/Hersir: raidy do hry posiela iny officer
-            $script:Status.raids = 'neposiela (raidy posiela len Herkonungr, Jarl alebo Hersir)'
-            $script:RaidPauseUntil = (Get-Date).AddMinutes(30)
-            return
-        }
-        $file = Get-RaidFile $Cfg.wow
-        if ($data.file -and $file) {
-            Write-RaidFile $file $data.file
-            Write-Log "Raidy: RaidData.lua zapisany (verzia $($data.v))"
-            $script:Status.raids = 'aktualne, zmena ' + (Get-Date -Format 'HH:mm:ss') + ' (v hre po /reload)'
-        } elseif ($script:Status.raids -notlike 'aktualne*') {
-            $script:Status.raids = 'aktualne'
-        }
-        Start-RaidPoll $Cfg
-    } catch {
-        $script:RaidTask = $null
-        $script:RaidPauseUntil = (Get-Date).AddSeconds(60)
-        Write-Log "Raidy: chyba $($_.Exception.Message)"
+    if (-not $r.data.ok) {
+        # officer bez ranku Herkonungr/Jarl/Hersir: raidy do hry posiela iny officer
+        $script:Status.raids = 'neposiela (raidy posiela len Herkonungr, Jarl alebo Hersir)'
+        return 1800
     }
+    if ($r.data.unchanged) {
+        if ($script:Status.raids -notlike 'aktualne*') { $script:Status.raids = 'aktualne' }
+        return 0
+    }
+    if ($null -eq $r.data.data) { throw 'web neposlal data (stary web?)' }
+    Write-RaidFile $file (ConvertTo-RaidFile $r.data.v $r.data.data)
+    Write-Log "Raidy: RaidData.lua zapisany (verzia $($r.data.v))"
+    $script:Status.raids = 'aktualne, zmena ' + (Get-Date -Format 'HH:mm:ss') + ' (v hre po /reload)'
+    return 0
 }
 
-# Jednorazovo (-Once): bez cakania, zapise aktualny stav
-function Invoke-RaidOnce($Cfg) {
-    $file = Get-RaidFile $Cfg.wow
-    if (-not $file) { $script:Status.raids = 'addon NikoDruzina nie je v hre'; return }
-    $r = Invoke-Web '/api/bridge/raids' ([Text.Encoding]::UTF8.GetBytes('{}')) $false
-    if (-not $r.ok) { $script:Status.raids = "chyba $($r.code) $($r.error)"; return }
-    if (-not $r.data.ok) { $script:Status.raids = 'neposiela (raidy posiela len Herkonungr, Jarl alebo Hersir)'; return }
-    Write-RaidFile $file $r.data.file
-    $script:Status.raids = "RaidData.lua zapisany (verzia $($r.data.v))"
-}
-
+# Kazda cast kontroly zvlast: chyba jednej (napr. ceny z AH) nezastavi ostatne (EPGP, roster)
 function Invoke-Checks($Cfg, [bool]$Force) {
-    try {
-        if ($Force -or ((Get-Date) - $script:Status.lastHello).TotalMinutes -ge 5) { Invoke-Hello $Cfg }
-        Invoke-NikoCheck $Cfg
-    } catch {
-        Write-Log "Chyba: $($_.Exception.Message)"
+    if ($Force -or ((Get-Date) - $script:Status.lastHello).TotalMinutes -ge 5) {
+        try { Invoke-Hello $Cfg } catch { Write-Log "Hlasenie: chyba $($_.Exception.Message)" }
     }
+    try { Invoke-NikoCheck $Cfg } catch { Write-Log "NikoDruzina.lua: chyba $($_.Exception.Message)" }
+}
+
+# --- Praca na pozadi (1.5.0) ---
+# Siet bezi v dvoch vlaknach (runspace) mimo ikony: kontroly (hlasenie, EPGP, ceny) a raidy. Ikona a menu
+# tak nezamrznu ani pri pomalom webe. Vlakno spusti ten isty skript s -Worker a zdiela s ikonou $MostShared.
+function Invoke-Worker([string]$Kind) {
+    $cfg = $MostShared.cfg
+    if ($Kind -eq 'checks') {
+        $force = $true
+        while (-not $MostShared.stop) {
+            Invoke-Checks $cfg ($force -or $MostShared.checkNow)
+            $force = $false
+            $MostShared.checkNow = $false
+            for ($i = 0; $i -lt 60 -and -not $MostShared.stop -and -not $MostShared.checkNow; $i++) { Start-Sleep -Seconds 1 }
+        }
+    } elseif ($Kind -eq 'raids') {
+        while (-not $MostShared.stop) {
+            $wait = 60
+            try { $wait = Invoke-RaidRound $cfg } catch {
+                $script:Status.raids = "chyba: $($_.Exception.Message)"
+                Write-Log "Raidy: chyba $($_.Exception.Message)"
+            }
+            for ($i = 0; $i -lt $wait -and -not $MostShared.stop; $i++) { Start-Sleep -Seconds 1 }
+        }
+    }
+}
+
+function Start-Worker([string]$Kind) {
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.ApartmentState = 'STA'
+    $rs.ThreadOptions = 'ReuseThread'
+    $rs.Open()
+    $rs.SessionStateProxy.SetVariable('MostShared', $MostShared)
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddCommand($PSCommandPath).AddParameter('Worker', $Kind).AddParameter('Server', $Server)
+    [void]$ps.BeginInvoke()
+    return $ps
+}
+
+# Kluc web odmietol: oznam s ponukou znova sparovat (klik na bublinu alebo menu ikony)
+function Set-KeyBad {
+    $MostShared.keyBad = $true
+    $script:Status.web = 'kluc neplati (zruseny alebo uz nie si officer)'
+    Show-Notice 'key' 'Most uz nema povolenie od webu. Klikni sem alebo v menu ikony na Znova sparovat s webom.' 'Warning'
 }
 
 # --- Start ---
 
+# Vlakno na pozadi (Start-Worker): len praca so sietou, bez ikony a okien
+if ($Worker) {
+    Invoke-Worker $Worker
+    return
+}
+
 $serverArg = ''
 if ($Server -ne 'https://druzinaseveru.eu') { $serverArg = " -Server `"$Server`"" }
+
+# Uz bezi: nic neinstalovat ani neparovat (dva mosty naraz by si prepisovali nastavenia)
+if (-not $Once -and -not $Hidden) {
+    $existing = $null
+    if ([Threading.Mutex]::TryOpenExisting('Local\DruzinaSeveruMost', [ref]$existing)) {
+        $existing.Dispose()
+        Show-Message "Most uz bezi - jeho ikona je pri hodinach (mozno pod sipkou).`nNovu verziu nainstalujes tak, ze ho cez ikonu ukoncis a znova spustis Spustit Most.cmd." | Out-Null
+        exit 0
+    }
+}
+$mutex = $null
+if ($Hidden) {
+    $created = $false
+    $mutex = New-Object Threading.Mutex($true, 'Local\DruzinaSeveruMost', [ref]$created)
+    if (-not $created) { exit 0 }
+}
 
 # instalacia z rozbaleneho ZIP-u: kopia do %APPDATA% (stiahnuty priecinok sa potom moze zmazat) + ponuka Start
 if ($Install) {
@@ -606,11 +717,12 @@ $cfg = Read-Config
 if ($Setup -or $Key -or -not (Get-Key $cfg) -or -not (Test-WowDir $cfg.wow)) {
     if (-not (Invoke-Setup $cfg)) { exit 1 }
 }
-$script:ApiKey = Get-Key $cfg
+$MostShared.apiKey = Get-Key $cfg
+$MostShared.cfg = $cfg
 
 if ($Once) {
     Invoke-Checks $cfg $true
-    try { Invoke-RaidOnce $cfg } catch { $script:Status.raids = "chyba $($_.Exception.Message)" }
+    try { [void](Invoke-RaidRound $cfg $false) } catch { $script:Status.raids = "chyba $($_.Exception.Message)" }
     Write-Host "Web: $($script:Status.web)`nNikoDruzina: $($script:Status.niko)`nTSM: $($script:Status.tsm)`nAuctionator: $($script:Status.auc)`nRaidy: $($script:Status.raids)"
     exit 0
 }
@@ -624,11 +736,18 @@ if (-not $Hidden) {
     exit 0
 }
 
-$created = $false
-$mutex = New-Object Threading.Mutex($true, 'Local\DruzinaSeveruMost', [ref]$created)
-if (-not $created) {
-    Show-Message "Most uz bezi - jeho ikona je pri hodinach (mozno pod sipkou).`nNovu verziu spustis tak, ze ho cez ikonu ukoncis a spustis znova z ponuky Start." | Out-Null
-    exit 0
+# Znova sparovat s webom (zruseny kluc, novy pocitac): kod v okne, povolenie na webe, novy kluc
+function Invoke-RePair {
+    $k = Invoke-Pairing
+    if ($k -notmatch '^[0-9a-f]{64}$') { return }
+    Set-Prop $cfg 'key' (ConvertTo-SecureString $k -AsPlainText -Force | ConvertFrom-SecureString)
+    Save-Config $cfg
+    $MostShared.apiKey = $k
+    $MostShared.keyBad = $false
+    Clear-Notice 'key'
+    $MostShared.checkNow = $true
+    Write-Log 'Most je znova sparovany s webom'
+    $script:Tray.ShowBalloonTip(5000, $Title, 'Most je znova sparovany s webom.', 'Info')
 }
 
 $script:Tray = New-Object Windows.Forms.NotifyIcon
@@ -636,13 +755,15 @@ $script:Tray.Icon = Get-TrayIcon
 Update-Shortcuts $cfg
 $script:Tray.Text = $Title
 $script:Tray.Visible = $true
+$script:Tray.add_BalloonTipClicked({ if ($MostShared.keyBad) { Invoke-RePair } })
 $script:Uninstall = $false
 $menu = New-Object Windows.Forms.ContextMenuStrip
 $menu.Items.Add('Stav', $null, {
     $t = "Verzia $Version`nWeb: $($script:Status.web)`nNikoDruzina: $($script:Status.niko)`nTSM: $($script:Status.tsm)`nAuctionator: $($script:Status.auc)`nRaidy: $($script:Status.raids)`nHra: $($cfg.wow)"
     Show-Message $t | Out-Null
 }) | Out-Null
-$menu.Items.Add('Skontrolovat teraz', $null, { Invoke-Checks $cfg $true }) | Out-Null
+$menu.Items.Add('Skontrolovat teraz', $null, { $MostShared.checkNow = $true }) | Out-Null
+$menu.Items.Add('Znova sparovat s webom', $null, { Invoke-RePair }) | Out-Null
 $menu.Items.Add('Otvorit log', $null, { Start-Process notepad.exe $LogFile }) | Out-Null
 $menu.Items.Add('Otvorit stranku Most', $null, { Start-Process "$Server/#/bridge" }) | Out-Null
 $auto = New-Object Windows.Forms.ToolStripMenuItem('Spustat s Windowsom')
@@ -651,8 +772,12 @@ $auto.add_Click({ Set-AutoStart (-not (Test-Path $StartupLink)) $cfg; $auto.Chec
 $menu.Items.Add($auto) | Out-Null
 $menu.Items.Add('Odinstalovat', $null, {
     if ((Show-Message "Odinstalovat Most z tohto pocitaca?`n`nZmaze skratky, nastavenia a log a zrusi kluc na webe. Subory hry sa nemenia." 'YesNo') -ne 'Yes') { return }
-    $r = Invoke-Web '/api/bridge/bye' ([Text.Encoding]::UTF8.GetBytes('{}')) $false
-    if (-not $r.ok) { Write-Log "Zrusenie kluca na webe: chyba $($r.code) - zrus ho rucne na stranke Most" }
+    $r = Invoke-Web '/api/bridge/bye' ([Text.Encoding]::UTF8.GetBytes('{}')) $false 15
+    if (-not $r.ok) {
+        # log sa zmaze: upozornit hned, kym je co citat
+        $ans = Show-Message "Kluc sa na webe nepodarilo zrusit ($($r.code) $($r.error)).`nZrus ho rucne na webe v Officer -> Most (pocitac $env:COMPUTERNAME).`n`nOdinstalovat aj tak?" 'YesNo'
+        if ($ans -ne 'Yes') { return }
+    }
     $script:Uninstall = $true
     $script:Tray.Visible = $false
     [Windows.Forms.Application]::Exit()
@@ -663,29 +788,31 @@ $script:Tray.ContextMenuStrip = $menu
 Write-Log "Most $Version spusteny (hra: $($cfg.wow))"
 if (-not $cfg.welcomed) {
     # len pri prvom spusteni, nie pri kazdom starte Windows
-    $script:Tray.ShowBalloonTip(8000, $Title, 'Most bezi. Ikona je tu pri hodinach (pravym klikom menu: stav, log, ukoncit).', 'Info')
+    $script:Tray.ShowBalloonTip(10000, $Title, 'Most bezi ako ikona pri hodinach (pravym klikom menu). Spusta sa so systemom Windows; vypnes to v menu ikony.', 'Info')
     Set-Prop $cfg 'welcomed' $true
     Save-Config $cfg
 }
-Invoke-Checks $cfg $true
-$timer = New-Object Windows.Forms.Timer
-$timer.Interval = 60000
-$timer.add_Tick({ Invoke-Checks $cfg $false })
-$timer.Start()
-# raidy: kazdu sekundu pozriet odpoved na otvorenu poziadavku (samotne cakanie bezi na pozadi)
-$raidTimer = New-Object Windows.Forms.Timer
-$raidTimer.Interval = 1000
-$raidTimer.add_Tick({ Invoke-RaidPoll $cfg })
-$raidTimer.Start()
+
+# Siet na pozadi; ikona len ukazuje oznamy z vlakien (bublina)
+$workers = @((Start-Worker 'checks'), (Start-Worker 'raids'))
+$uiTimer = New-Object Windows.Forms.Timer
+$uiTimer.Interval = 1000
+$uiTimer.add_Tick({
+    $n = $null
+    while ($MostShared.notices.TryDequeue([ref]$n)) { $script:Tray.ShowBalloonTip(8000, $Title, $n.text, $n.kind) }
+})
+$uiTimer.Start()
 [Windows.Forms.Application]::Run()
-$timer.Stop()
-$raidTimer.Stop()
+$uiTimer.Stop()
+$MostShared.stop = $true
 $script:Tray.Dispose()
-$mutex.ReleaseMutex()
+if ($mutex) { $mutex.ReleaseMutex() }
 if ($script:Uninstall) {
     foreach ($f in @($StartupLink, $StartMenuLink)) { if (Test-Path $f) { Remove-Item $f -Force } }
     Remove-Item -Path $Dir -Recurse -Force -ErrorAction SilentlyContinue
     Show-Message 'Most je odinstalovany. Stiahnuty priecinok so skriptom mozes zmazat.' | Out-Null
-    exit 0
+} else {
+    Write-Log 'Most ukonceny'
 }
-Write-Log 'Most ukonceny'
+# vlakna mozu prave cakat na web: proces sa ukonci aj s nimi
+[Environment]::Exit(0)

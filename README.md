@@ -12,9 +12,11 @@ V repozitári sú tri súbory:
 
 | Súbor | Čo to je |
 |---|---|
-| [`DruzinaSeveru-Most.ps1`](DruzinaSeveru-Most.ps1) | celý skript: asi 650 riadkov PowerShellu, ktorý je súčasťou Windows |
+| [`DruzinaSeveru-Most.ps1`](DruzinaSeveru-Most.ps1) | celý skript: asi 800 riadkov PowerShellu, ktorý je súčasťou Windows |
 | [`Spustit Most.cmd`](Spustit%20Most.cmd) | pár riadkov, ktoré skript spustia dvojklikom (bez okna) |
 | [`most.ico`](most.ico) | znak Družiny Severu pre ikonu pri hodinách |
+
+V repozitári je aj [`CHANGELOG.md`](CHANGELOG.md) (zmeny po verziách) a [`SHA256SUMS.txt`](SHA256SUMS.txt) (kontrolné súčty súborov).
 
 Skript a spúšťač si pred spustením pokojne celé prečítaj (pravý klik → Upraviť alebo Otvoriť v Poznámkovom bloku).
 
@@ -55,7 +57,12 @@ Pri prvom spustení ešte nájde priečinok hry (z registra Windows alebo bežn�
 - `NikoDruzina.lua`, keď sa zmení (po `/reload` alebo odhlásení),
 - ceny TSM, len keď sú novšie než tie, ktoré už web má (pri viacerých officeroch stačí jeden upload),
 - ceny z Auctionatora, len po novom veľkom skene, ktorý je novší než ten na webe,
-- raz za 5 minút krátke hlásenie: verzia skriptu a ktoré súbory našiel (officeri to vidia na webe).
+- raz za 5 minút krátke hlásenie: verzia skriptu, či našiel `NikoDruzina.lua` a v koľkých účtoch WoW, stav cien TSM a Auctionatora (čas posledného skenu). Officeri to vidia na webe.
+- pri párovaní názov počítača (`%COMPUTERNAME%`), aby officeri na webe vedeli, ktorý počítač povoľujú.
+
+Raidy, remeselníkov a raidový progres dostáva z webu ako **dáta (JSON)**, nie ako kód. Súbor `RaidData.lua` zapíše most sám a obsahuje len tabuľky, čísla a texty: ani zneužitý web by cez most nedostal do hry žiadny kód.
+
+Komunikuje len cez **HTTPS**. Sieť beží na pozadí, takže ikona nezamrzne ani pri pomalom webe.
 
 **Nerobí:**
 
@@ -88,6 +95,7 @@ Pravým klikom na ikonu:
 |---|---|
 | **Stav** | ukáže, či je spojenie s webom v poriadku, či skript našiel súbory a kedy naposledy zapísal raidy |
 | **Skontrolovat teraz** | pošle zmeny hneď, bez čakania |
+| **Znova sparovat s webom** | nové povolenie na webe (keď kľúč niekto zrušil alebo si stratil officerskú rolu a dostal ju späť); ponúkne sa aj samo v bubline |
 | **Otvorit log** | zoznam všetkých odoslaní |
 | **Otvorit stranku Most** | otvorí web |
 | **Spustat s Windowsom** | zapne alebo vypne automatické spúšťanie |
@@ -102,7 +110,7 @@ Ikona pri hodinach → **Odinstalovat**. Most:
 
 - zmaže zástupcov v ponuke Štart a pri spustení Windows,
 - zmaže priečinok `%APPDATA%\DruzinaSeveru` (kópiu skriptu, nastavenia, kľúč a log),
-- zruší svoj kľúč na webe.
+- zruší svoj kľúč na webe. Ak web práve nie je dostupný, most to povie ešte pred zmazaním a kľúč potom zrušíš na webe v **Officer → Most**.
 
 Súbory hry sa nemenia (posledný `RaidData.lua` ostane, addon ho len prečíta).
 
