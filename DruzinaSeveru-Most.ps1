@@ -18,6 +18,8 @@
 #
 # Instalacia (subor "Spustit Most.cmd" dvojklikom): skript sa skopiruje do %APPDATA%\DruzinaSeveru,
 # prida sa do ponuky Start a pri prvom spusteni otvori web, kde ho officer povoli (parovanie, ziadne kopirovanie kluca).
+# 1.4.0: spusta sa s Windowsom (vypnut sa da v menu ikony), bez okna aj vo Windows Terminal (cez conhost --headless)
+# a pri hodinach ma ikonu Druziny Severu (most.ico vedla skriptu).
 # V %APPDATA%\DruzinaSeveru su aj nastavenia a log; kluc je zasifrovany cez Windows (precita ho len tvoj ucet na tomto PC).
 # Odinstalovanie: ikona pri hodinach -> Odinstalovat (zmaze skratky, nastavenia a zrusi kluc na webe).
 #
@@ -28,7 +30,7 @@
 
 param([switch]$Install, [switch]$Setup, [switch]$Once, [switch]$Hidden, [string]$Key = '', [string]$Server = 'https://druzinaseveru.eu')
 
-$Version = '1.3.0'
+$Version = '1.4.0'
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, System.Net.Http
@@ -37,6 +39,10 @@ $Dir = Join-Path $env:APPDATA 'DruzinaSeveru'
 $ConfigFile = Join-Path $Dir 'most.json'
 $LogFile = Join-Path $Dir 'most.log'
 $InstallPath = Join-Path $Dir 'DruzinaSeveru-Most.ps1'
+$IconFile = Join-Path $Dir 'most.ico'
+# Windows 11 otvara powershell vo Windows Terminal, ktory -WindowStyle Hidden ignoruje (okno ostane otvorene).
+# conhost.exe --headless spusti konzolu bez okna; na starsich Windows ostane priame spustenie.
+$Conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
 $Title = 'Most Druziny Severu'
 $StartupLink = Join-Path ([Environment]::GetFolderPath('Startup')) 'Most Druziny Severu.lnk'
 $StartMenuLink = Join-Path ([Environment]::GetFolderPath('Programs')) 'Most Druziny Severu.lnk'
@@ -79,20 +85,47 @@ function Show-Message([string]$Text, [string]$Buttons = 'OK') {
 
 # --- Skratky (ponuka Start, spustanie s Windowsom) ---
 
+# Prikaz na spustenie bez okna: conhost --headless powershell ... (ak conhost nie je, priamo powershell)
+function Get-Launch([string]$Script, [string]$Extra = '') {
+    $ps = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$Script`" -Hidden$Extra"
+    if (Test-Path $Conhost) { return @{ exe = $Conhost; args = "--headless `"$PowerShell`" $ps" } }
+    return @{ exe = $PowerShell; args = $ps }
+}
+
 function New-Shortcut([string]$Path) {
+    $launch = Get-Launch $InstallPath
     $sh = New-Object -ComObject WScript.Shell
     $lnk = $sh.CreateShortcut($Path)
-    $lnk.TargetPath = $PowerShell
-    $lnk.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$InstallPath`" -Hidden"
+    $lnk.TargetPath = $launch.exe
+    $lnk.Arguments = $launch.args
     $lnk.WorkingDirectory = $Dir
-    $lnk.IconLocation = "$PowerShell,0"
-    $lnk.Description = 'Posiela EPGP, roster gildy a ceny TSM na druzinaseveru.eu'
+    $lnk.WindowStyle = 7
+    if (Test-Path $IconFile) { $lnk.IconLocation = "$IconFile,0" } else { $lnk.IconLocation = "$PowerShell,0" }
+    $lnk.Description = 'Most Druziny Severu: EPGP, roster, ceny z AH a raidy pre addon'
     $lnk.Save()
 }
 
-function Set-AutoStart([bool]$On) {
+# Spustanie s Windowsom: predvolene zapnute, vypnutie z menu si most zapamata (autostartOff)
+function Set-AutoStart([bool]$On, $Cfg = $null) {
     if ($On) { New-Shortcut $StartupLink; Write-Log 'Spustanie s Windowsom: zapnute' }
     elseif (Test-Path $StartupLink) { Remove-Item $StartupLink -Force; Write-Log 'Spustanie s Windowsom: vypnute' }
+    if ($Cfg) { Set-Prop $Cfg 'autostartOff' (-not $On); Save-Config $Cfg }
+}
+
+# Skratky v novej podobe (bez okna, ikona gildy): pri kazdom starte, aby ich mali aj starsie instalacie
+function Update-Shortcuts($Cfg) {
+    try {
+        New-Shortcut $StartMenuLink
+        if (-not $Cfg.autostartOff) { New-Shortcut $StartupLink }
+    } catch { Write-Log "Skratky: chyba $($_.Exception.Message)" }
+}
+
+# Ikona pri hodinach: znak gildy (most.ico), inak ikona PowerShellu
+function Get-TrayIcon {
+    if (Test-Path $IconFile) {
+        try { return New-Object Drawing.Icon($IconFile, [Windows.Forms.SystemInformation]::SmallIconSize) } catch { }
+    }
+    return [Drawing.Icon]::ExtractAssociatedIcon($PowerShell)
 }
 
 # --- Priecinok hry ---
@@ -252,12 +285,8 @@ function Invoke-Setup($Cfg) {
     }
     Set-Prop $Cfg 'wow' $wow
     Save-Config $Cfg
-    if (-not $Cfg.autostartAsked) {
-        $ans = Show-Message "Most je pripraveny (hra: $wow).`n`nSpustat ho automaticky so systemom Windows?" 'YesNo'
-        Set-AutoStart ($ans -eq 'Yes')
-        Set-Prop $Cfg 'autostartAsked' $true
-        Save-Config $Cfg
-    }
+    # 1.4.0: so systemom Windows sa spusta bez otazky (vypnut sa da v menu ikony)
+    if (-not $Cfg.autostartOff) { Set-AutoStart $true }
     Write-Log "Nastavene: priecinok hry $wow"
     return $true
 }
@@ -566,6 +595,8 @@ if ($Server -ne 'https://druzinaseveru.eu') { $serverArg = " -Server `"$Server`"
 # instalacia z rozbaleneho ZIP-u: kopia do %APPDATA% (stiahnuty priecinok sa potom moze zmazat) + ponuka Start
 if ($Install) {
     if ($PSCommandPath -ne $InstallPath) { Copy-Item -Path $PSCommandPath -Destination $InstallPath -Force }
+    $icon = Join-Path (Split-Path -Parent $PSCommandPath) 'most.ico'
+    if ((Test-Path $icon) -and ($icon -ne $IconFile)) { Copy-Item -Path $icon -Destination $IconFile -Force }
     New-Shortcut $StartMenuLink
     if (Test-Path $StartupLink) { New-Shortcut $StartupLink }
     Write-Log "Nainstalovana verzia $Version do $InstallPath"
@@ -588,7 +619,8 @@ if ($Once) {
 if (-not $Hidden) {
     $target = $PSCommandPath
     if (Test-Path $InstallPath) { $target = $InstallPath }
-    Start-Process $PowerShell -ArgumentList "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$target`" -Hidden$serverArg" -WindowStyle Hidden
+    $launch = Get-Launch $target $serverArg
+    Start-Process $launch.exe -ArgumentList $launch.args -WindowStyle Hidden
     exit 0
 }
 
@@ -600,7 +632,8 @@ if (-not $created) {
 }
 
 $script:Tray = New-Object Windows.Forms.NotifyIcon
-$script:Tray.Icon = [Drawing.Icon]::ExtractAssociatedIcon($PowerShell)
+$script:Tray.Icon = Get-TrayIcon
+Update-Shortcuts $cfg
 $script:Tray.Text = $Title
 $script:Tray.Visible = $true
 $script:Uninstall = $false
@@ -614,7 +647,7 @@ $menu.Items.Add('Otvorit log', $null, { Start-Process notepad.exe $LogFile }) | 
 $menu.Items.Add('Otvorit stranku Most', $null, { Start-Process "$Server/#/bridge" }) | Out-Null
 $auto = New-Object Windows.Forms.ToolStripMenuItem('Spustat s Windowsom')
 $auto.Checked = Test-Path $StartupLink
-$auto.add_Click({ Set-AutoStart (-not (Test-Path $StartupLink)); $auto.Checked = Test-Path $StartupLink })
+$auto.add_Click({ Set-AutoStart (-not (Test-Path $StartupLink)) $cfg; $auto.Checked = Test-Path $StartupLink })
 $menu.Items.Add($auto) | Out-Null
 $menu.Items.Add('Odinstalovat', $null, {
     if ((Show-Message "Odinstalovat Most z tohto pocitaca?`n`nZmaze skratky, nastavenia a log a zrusi kluc na webe. Subory hry sa nemenia." 'YesNo') -ne 'Yes') { return }

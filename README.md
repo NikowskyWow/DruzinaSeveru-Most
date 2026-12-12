@@ -8,14 +8,15 @@ Malý skript pre officerov gildy **Družina Severu** (WoW Forever). Beží na PC
 
 Opačným smerom nesie **najbližšie raidy** z webu do addonu NikoDruzina (prihlásení, finálny roster, náhradníci). Robí to len most officera v ranku Herkonungr, Jarl alebo Hersir, addon ich potom rozošle celej gilde.
 
-V repozitári sú dva súbory:
+V repozitári sú tri súbory:
 
 | Súbor | Čo to je |
 |---|---|
 | [`DruzinaSeveru-Most.ps1`](DruzinaSeveru-Most.ps1) | celý skript: asi 650 riadkov PowerShellu, ktorý je súčasťou Windows |
-| [`Spustit Most.cmd`](Spustit%20Most.cmd) | dva riadky, ktoré skript spustia dvojklikom |
+| [`Spustit Most.cmd`](Spustit%20Most.cmd) | pár riadkov, ktoré skript spustia dvojklikom (bez okna) |
+| [`most.ico`](most.ico) | znak Družiny Severu pre ikonu pri hodinách |
 
-Oba si pred spustením pokojne celé prečítaj (pravý klik → Upraviť alebo Otvoriť v Poznámkovom bloku).
+Skript a spúšťač si pred spustením pokojne celé prečítaj (pravý klik → Upraviť alebo Otvoriť v Poznámkovom bloku).
 
 ---
 
@@ -27,7 +28,7 @@ Oba si pred spustením pokojne celé prečítaj (pravý klik → Upraviť alebo 
    - Windows sa môže spýtať, či spustiť súbor z internetu. Potvrď.
    - Ak sa ukáže modré okno **„Windows chránil váš počítač“**, klikni **Ďalšie informácie → Spustiť aj tak**. Skript nie je podpísaný certifikátom (ten stojí stovky eur ročne), preto Windows varuje.
 4. Most ukáže okno s kódom a otvorí web s tým istým kódom. Ak nie si na webe prihlásený, prihlás sa cez Discord. Over, že kód sedí, a klikni **Povoliť tento počítač**.
-5. Most sa spýta, či sa má spúšťať s Windowsom, a potom beží ako ikona pri hodinách.
+5. Most potom beží ako ikona Družiny Severu pri hodinách (bez okna) a spúšťa sa so systémom Windows. Vypnúť to môžeš v menu ikony (**Spustat s Windowsom**).
 
 Pri prvom spustení sa skript skopíruje do `%APPDATA%\DruzinaSeveru` a pridá sa do ponuky Štart (**Most Druziny Severu**). Stiahnutý priečinok potom môžeš zmazať.
 
@@ -63,7 +64,9 @@ Pri prvom spustení ešte nájde priečinok hry (z registra Windows alebo bežn�
 - nepracuje s heslami ani s Battle.net účtom,
 - neposiela nič inam.
 
-Okrem vlastného priečinka `%APPDATA%\DruzinaSeveru` (kópia skriptu, nastavenia, log) vytvorí len zástupcu v ponuke Štart. Ak to povolíš, aj zástupcu na spúšťanie s Windowsom.
+Okrem vlastného priečinka `%APPDATA%\DruzinaSeveru` (kópia skriptu, ikona, nastavenia, log) vytvorí len zástupcu v ponuke Štart a zástupcu na spúšťanie s Windowsom (ten môžeš v menu ikony vypnúť).
+
+Most sa spúšťa cez `conhost.exe --headless`, aby sa neotvorilo okno: Windows 11 inak otvára PowerShell vo Windows Terminal, ktorý by ostal otvorený, kým most beží.
 
 Každé odoslanie zapíše do logu (`%APPDATA%\DruzinaSeveru\most.log`, z ikony **Otvorit log**).
 
