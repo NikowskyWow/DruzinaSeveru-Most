@@ -34,7 +34,7 @@
 
 param([switch]$Install, [switch]$Setup, [switch]$Once, [switch]$Hidden, [string]$Key = '', [string]$Server = 'https://druzinaseveru.eu', [string]$Worker = '')
 
-$Version = '1.5.0'
+$Version = '1.5.1'
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -96,7 +96,8 @@ function Save-Config($Cfg) {
     try {
         $tmp = "$ConfigFile.tmp"
         [IO.File]::WriteAllText($tmp, ($Cfg | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
-        if (Test-Path $ConfigFile) { [IO.File]::Replace($tmp, $ConfigFile, $null) } else { [IO.File]::Move($tmp, $ConfigFile) }
+        # bez zalohy: [NullString]::Value, lebo PowerShell by $null poslal ako prazdnu cestu (chyba v 1.5.0)
+        if (Test-Path $ConfigFile) { [IO.File]::Replace($tmp, $ConfigFile, [NullString]::Value) } else { [IO.File]::Move($tmp, $ConfigFile) }
     } finally { [Threading.Monitor]::Exit($MostShared.lock) }
 }
 

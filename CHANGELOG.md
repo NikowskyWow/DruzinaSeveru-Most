@@ -1,5 +1,8 @@
 # Changelog Mostu Družiny Severu
 
+## 1.5.1 (2026-12-12)
+- Oprava: uloženie nastavení (Spustat s Windowsom, prvé spustenie, Znova sparovat s webom) padalo s chybou "The path is not of a legal form".
+
 ## 1.5.0 (2026-12-12)
 - Raidy, remeselníkov a progres dostáva z webu ako dáta (JSON); `RaidData.lua` zapíše most sám (len tabuľky, čísla, texty). Žiadny kód zo servera sa do hry nedostane.
 - Sieť beží na pozadí (dve vlákna): ikona a menu nezamrznú ani pri pomalom webe alebo veľkom uploade.
