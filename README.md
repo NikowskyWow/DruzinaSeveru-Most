@@ -6,11 +6,13 @@ Malý skript pre officerov gildy **Družina Severu** (WoW Forever). Beží na PC
 - **roster gildy** s rankami, ktorý addon officera zapíše pri odhlásení alebo `/reload` (web podľa neho nastaví roly na Discorde do minúty, Battle.net ukazuje zmeny asi o 15 minút neskôr),
 - **ceny z AH** z TSM desktop app alebo z addonu Auctionator (stačí jedno z nich, môžu byť aj oba).
 
+Opačným smerom nesie **najbližšie raidy** z webu do addonu NikoDruzina (prihlásení, finálny roster, náhradníci). Robí to len most officera v ranku Herkonungr, Jarl alebo Hersir, addon ich potom rozošle celej gilde.
+
 V repozitári sú dva súbory:
 
 | Súbor | Čo to je |
 |---|---|
-| [`DruzinaSeveru-Most.ps1`](DruzinaSeveru-Most.ps1) | celý skript: asi 550 riadkov PowerShellu, ktorý je súčasťou Windows |
+| [`DruzinaSeveru-Most.ps1`](DruzinaSeveru-Most.ps1) | celý skript: asi 650 riadkov PowerShellu, ktorý je súčasťou Windows |
 | [`Spustit Most.cmd`](Spustit%20Most.cmd) | dva riadky, ktoré skript spustia dvojklikom |
 
 Oba si pred spustením pokojne celé prečítaj (pravý klik → Upraviť alebo Otvoriť v Poznámkovom bloku).
@@ -45,6 +47,8 @@ Z `Auctionator.lua` vystrihne a pošle **len cenovú databázu** a čas posledn�
 
 Pri prvom spustení ešte nájde priečinok hry (z registra Windows alebo bežných ciest, inak sa ťa spýta).
 
+**Zapisuje do priečinka hry len jeden súbor:** `Interface\AddOns\NikoDruzina\RaidData.lua` s najbližšími raidmi (len Herkonungr, Jarl a Hersir). Most drží u webu jednu otvorenú požiadavku a web odpovie hneď po zmene raidu (prihláška, roster). Hra súbor načíta pri prihlásení alebo po `/reload`.
+
 **Posiela len na `https://druzinaseveru.eu`:**
 
 - `NikoDruzina.lua`, keď sa zmení (po `/reload` alebo odhlásení),
@@ -54,7 +58,7 @@ Pri prvom spustení ešte nájde priečinok hry (z registra Windows alebo bežn�
 
 **Nerobí:**
 
-- nič nezapisuje do priečinka hry,
+- do priečinka hry nezapisuje nič okrem `RaidData.lua`,
 - neotvára iné súbory,
 - nepracuje s heslami ani s Battle.net účtom,
 - neposiela nič inam.
@@ -67,7 +71,7 @@ Každé odoslanie zapíše do logu (`%APPDATA%\DruzinaSeveru\most.log`, z ikony 
 
 Pri povolení na webe vznikne pre tento počítač osobný kľúč. Skript si ho vyzdvihne sám, takže ho nikto nekopíruje. Kľúč:
 
-- smie **len nahrávať**: EPGP ani nič iné ním prečítať nejde,
+- smie **len nahrávať** a čítať najbližšie raidy pre addon (a to len v ranku Herkonungr, Jarl alebo Hersir): EPGP ani nič iné ním prečítať nejde,
 - prestane platiť, keď stratíš officerskú rolu,
 - ktorýkoľvek officer ho na webe v **Officer → Most** môže kedykoľvek zrušiť.
 
@@ -79,7 +83,7 @@ Pravým klikom na ikonu:
 
 | Položka | Čo robí |
 |---|---|
-| **Stav** | ukáže, či je spojenie s webom v poriadku a či skript našiel súbory |
+| **Stav** | ukáže, či je spojenie s webom v poriadku, či skript našiel súbory a kedy naposledy zapísal raidy |
 | **Skontrolovat teraz** | pošle zmeny hneď, bez čakania |
 | **Otvorit log** | zoznam všetkých odoslaní |
 | **Otvorit stranku Most** | otvorí web |
@@ -97,7 +101,7 @@ Ikona pri hodinach → **Odinstalovat**. Most:
 - zmaže priečinok `%APPDATA%\DruzinaSeveru` (kópiu skriptu, nastavenia, kľúč a log),
 - zruší svoj kľúč na webe.
 
-Súbory hry sa nemenia.
+Súbory hry sa nemenia (posledný `RaidData.lua` ostane, addon ho len prečíta).
 
 ## Pre pokročilých
 

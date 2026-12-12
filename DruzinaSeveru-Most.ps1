@@ -10,7 +10,10 @@
 #      Z neho posle LEN cenovu databazu a cas posledneho velkeho skenu (nie historiu predajov, zoznamy ani nastavenia),
 #      a len ked je sken novsi nez ten, co uz web ma.
 #   4. Raz za 5 minut povie webu svoju verziu a ktore subory nasiel (vidia to officeri na stranke Most).
-# Do priecinka WoW nic nezapisuje, iny subor neotvara, hesla ani Battle.net ucet nepouziva.
+#   5. Raidy pre addon (1.3.0): drzi u webu jednu otvorenu poziadavku, web odpovie hned po zmene raidu
+#      (prihlaska, roster). Hotovy subor zapise do Interface\AddOns\NikoDruzina\RaidData.lua. Len officer
+#      v ranku Herkonungr, Jarl alebo Hersir (overuje web). Hra subor nacita pri prihlaseni alebo /reload.
+# Do priecinka WoW zapisuje len ten jeden subor (RaidData.lua), iny subor neotvara, hesla ani Battle.net ucet nepouziva.
 # Posiela len na adresu nizsie ($Server). Kazde odoslanie zapise do logu (menu ikony -> Otvorit log).
 #
 # Instalacia (subor "Spustit Most.cmd" dvojklikom): skript sa skopiruje do %APPDATA%\DruzinaSeveru,
@@ -25,10 +28,10 @@
 
 param([switch]$Install, [switch]$Setup, [switch]$Once, [switch]$Hidden, [string]$Key = '', [string]$Server = 'https://druzinaseveru.eu')
 
-$Version = '1.2.0'
+$Version = '1.3.0'
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing, System.Net.Http
 
 $Dir = Join-Path $env:APPDATA 'DruzinaSeveru'
 $ConfigFile = Join-Path $Dir 'most.json'
@@ -332,7 +335,7 @@ function Read-Stable($File) {
 # --- Kontroly ---
 
 $script:ApiKey = $null   # kluc pre web (parameter -Key je len pre rucne zadanie)
-$script:Status = @{ niko = 'zatial nekontrolovane'; tsm = 'zatial nekontrolovane'; auc = 'zatial nekontrolovane'; web = 'zatial bez spojenia'; lastHello = [datetime]::MinValue }
+$script:Status = @{ niko = 'zatial nekontrolovane'; tsm = 'zatial nekontrolovane'; auc = 'zatial nekontrolovane'; raids = 'zatial nekontrolovane'; web = 'zatial bez spojenia'; lastHello = [datetime]::MinValue }
 $script:Shown = @{}
 $script:Tray = $null
 
@@ -447,6 +450,105 @@ function Invoke-NikoCheck($Cfg) {
     $script:Status.niko = 'odoslane ' + (Get-Date -Format 'HH:mm') + ", $ep, roster $ro"
 }
 
+# --- Raidy pre addon (1.3.0) ---
+# Jedna otvorena poziadavka (long polling): web odpovie hned po zmene raidu, inak asi o 45 s "nic nove".
+# Bezi na pozadi (HttpClient), casovac kazdu sekundu len pozrie, ci uz prisla odpoved: ikona nezamrzne.
+$script:RaidClient = $null
+$script:RaidTask = $null
+$script:RaidPauseUntil = [datetime]::MinValue
+
+function Get-RaidFile([string]$Wow) {
+    $addon = Join-Path $Wow 'Interface\AddOns\NikoDruzina'
+    if (-not (Test-Path $addon)) { return $null }
+    return Join-Path $addon 'RaidData.lua'
+}
+
+# Odtlacok dat v zapisanom subore (v = "..."): ked subor chyba alebo je prazdny, pyta sa vsetko znova
+function Get-RaidSince([string]$File) {
+    if (-not $File -or -not (Test-Path $File)) { return $null }
+    $m = [regex]::Match([IO.File]::ReadAllText($File), 'v = "([0-9a-f]+)"')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return $null
+}
+
+function Write-RaidFile([string]$File, [string]$Text) {
+    $tmp = "$File.tmp"
+    [IO.File]::WriteAllText($tmp, $Text, (New-Object Text.UTF8Encoding($false)))
+    Move-Item -Path $tmp -Destination $File -Force
+}
+
+function Start-RaidPoll($Cfg) {
+    if ($script:RaidTask -or (Get-Date) -lt $script:RaidPauseUntil) { return }
+    $file = Get-RaidFile $Cfg.wow
+    if (-not $file) { $script:Status.raids = 'addon NikoDruzina nie je v hre'; $script:RaidPauseUntil = (Get-Date).AddMinutes(5); return }
+    if (-not $script:RaidClient) {
+        $script:RaidClient = New-Object System.Net.Http.HttpClient
+        $script:RaidClient.Timeout = [TimeSpan]::FromSeconds(90)
+    }
+    $since = Get-RaidSince $file
+    $body = '{}'
+    if ($since) { $body = '{"since":"' + $since + '"}' }
+    $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Post, ($Server + '/api/bridge/raids'))
+    $req.Headers.Add('Authorization', "Bearer $script:ApiKey")
+    $req.Content = New-Object System.Net.Http.StringContent($body, [Text.Encoding]::UTF8, 'application/json')
+    $script:RaidTask = $script:RaidClient.SendAsync($req)
+}
+
+# Volat casto (casovac 1 s): spracuje hotovu odpoved a hned zacne dalsie cakanie
+function Invoke-RaidPoll($Cfg) {
+    try {
+        if (-not $script:RaidTask) { Start-RaidPoll $Cfg; return }
+        if (-not $script:RaidTask.IsCompleted) { return }
+        $task = $script:RaidTask
+        $script:RaidTask = $null
+        if ($task.IsFaulted -or $task.IsCanceled) {
+            $script:Status.raids = 'web nedostupny, skusim znova o 30 s'
+            $script:RaidPauseUntil = (Get-Date).AddSeconds(30)
+            return
+        }
+        $res = $task.Result
+        $code = [int]$res.StatusCode
+        $text = $res.Content.ReadAsStringAsync().Result
+        if ($code -ne 200) {
+            $script:Status.raids = "chyba webu ($code)"
+            $script:RaidPauseUntil = (Get-Date).AddSeconds(60)
+            Write-Log "Raidy: chyba $code"
+            return
+        }
+        $data = $text | ConvertFrom-Json
+        if (-not $data.ok) {
+            # officer bez ranku Herkonungr/Jarl/Hersir: raidy do hry posiela iny officer
+            $script:Status.raids = 'neposiela (raidy posiela len Herkonungr, Jarl alebo Hersir)'
+            $script:RaidPauseUntil = (Get-Date).AddMinutes(30)
+            return
+        }
+        $file = Get-RaidFile $Cfg.wow
+        if ($data.file -and $file) {
+            Write-RaidFile $file $data.file
+            Write-Log "Raidy: RaidData.lua zapisany (verzia $($data.v))"
+            $script:Status.raids = 'aktualne, zmena ' + (Get-Date -Format 'HH:mm:ss') + ' (v hre po /reload)'
+        } elseif ($script:Status.raids -notlike 'aktualne*') {
+            $script:Status.raids = 'aktualne'
+        }
+        Start-RaidPoll $Cfg
+    } catch {
+        $script:RaidTask = $null
+        $script:RaidPauseUntil = (Get-Date).AddSeconds(60)
+        Write-Log "Raidy: chyba $($_.Exception.Message)"
+    }
+}
+
+# Jednorazovo (-Once): bez cakania, zapise aktualny stav
+function Invoke-RaidOnce($Cfg) {
+    $file = Get-RaidFile $Cfg.wow
+    if (-not $file) { $script:Status.raids = 'addon NikoDruzina nie je v hre'; return }
+    $r = Invoke-Web '/api/bridge/raids' ([Text.Encoding]::UTF8.GetBytes('{}')) $false
+    if (-not $r.ok) { $script:Status.raids = "chyba $($r.code) $($r.error)"; return }
+    if (-not $r.data.ok) { $script:Status.raids = 'neposiela (raidy posiela len Herkonungr, Jarl alebo Hersir)'; return }
+    Write-RaidFile $file $r.data.file
+    $script:Status.raids = "RaidData.lua zapisany (verzia $($r.data.v))"
+}
+
 function Invoke-Checks($Cfg, [bool]$Force) {
     try {
         if ($Force -or ((Get-Date) - $script:Status.lastHello).TotalMinutes -ge 5) { Invoke-Hello $Cfg }
@@ -477,7 +579,8 @@ $script:ApiKey = Get-Key $cfg
 
 if ($Once) {
     Invoke-Checks $cfg $true
-    Write-Host "Web: $($script:Status.web)`nNikoDruzina: $($script:Status.niko)`nTSM: $($script:Status.tsm)`nAuctionator: $($script:Status.auc)"
+    try { Invoke-RaidOnce $cfg } catch { $script:Status.raids = "chyba $($_.Exception.Message)" }
+    Write-Host "Web: $($script:Status.web)`nNikoDruzina: $($script:Status.niko)`nTSM: $($script:Status.tsm)`nAuctionator: $($script:Status.auc)`nRaidy: $($script:Status.raids)"
     exit 0
 }
 
@@ -503,7 +606,7 @@ $script:Tray.Visible = $true
 $script:Uninstall = $false
 $menu = New-Object Windows.Forms.ContextMenuStrip
 $menu.Items.Add('Stav', $null, {
-    $t = "Verzia $Version`nWeb: $($script:Status.web)`nNikoDruzina: $($script:Status.niko)`nTSM: $($script:Status.tsm)`nAuctionator: $($script:Status.auc)`nHra: $($cfg.wow)"
+    $t = "Verzia $Version`nWeb: $($script:Status.web)`nNikoDruzina: $($script:Status.niko)`nTSM: $($script:Status.tsm)`nAuctionator: $($script:Status.auc)`nRaidy: $($script:Status.raids)`nHra: $($cfg.wow)"
     Show-Message $t | Out-Null
 }) | Out-Null
 $menu.Items.Add('Skontrolovat teraz', $null, { Invoke-Checks $cfg $true }) | Out-Null
@@ -536,8 +639,14 @@ $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 60000
 $timer.add_Tick({ Invoke-Checks $cfg $false })
 $timer.Start()
+# raidy: kazdu sekundu pozriet odpoved na otvorenu poziadavku (samotne cakanie bezi na pozadi)
+$raidTimer = New-Object Windows.Forms.Timer
+$raidTimer.Interval = 1000
+$raidTimer.add_Tick({ Invoke-RaidPoll $cfg })
+$raidTimer.Start()
 [Windows.Forms.Application]::Run()
 $timer.Stop()
+$raidTimer.Stop()
 $script:Tray.Dispose()
 $mutex.ReleaseMutex()
 if ($script:Uninstall) {
